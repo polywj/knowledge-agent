@@ -1,9 +1,11 @@
 """Sync Markdown to an AnythingLLM workspace.
 
 Run from the workspace root with ANYTHINGLLM_API_KEY and ANYTHINGLLM_WORKSPACE
-set. If an embedding request has an uncertain outcome and its document is not
-in the workspace, verify the server has finished that request before using
---retry-uncertain. Purging replaced or deleted documents affects all workspaces.
+set. Progress is reported per file and sync stage; filenames are escaped when
+they cannot be displayed in the output encoding. If an embedding request has an
+uncertain outcome and its document is not in the workspace, verify the server
+has finished that request before using --retry-uncertain. Purging replaced or
+deleted documents affects all workspaces.
 """
 
 import argparse
@@ -12,6 +14,7 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import sys
 import tempfile
 import requests
 
@@ -151,6 +154,13 @@ def remove_system_documents(cfg: Config, doc_locations: list[str]) -> None:
   resp.raise_for_status()
 
 
+def display_key(rel_key: str) -> str:
+  encoding = getattr(sys.stdout, "encoding", None)
+  if not encoding:
+    return rel_key
+  return rel_key.encode(encoding, errors="backslashreplace").decode(encoding)
+
+
 def finish_pending(cfg: Config, manifest: dict, retry_uncertain: bool) -> None:
   pending = manifest.get("pending")
   if not pending:
@@ -164,6 +174,7 @@ def finish_pending(cfg: Config, manifest: dict, retry_uncertain: bool) -> None:
     )
 
   rel_key = pending["rel_key"]
+  shown_key = display_key(rel_key)
   new = pending["new"]
   old_location = pending["old_location"]
   new_location = new["doc_location"] if new else None
@@ -172,6 +183,7 @@ def finish_pending(cfg: Config, manifest: dict, retry_uncertain: bool) -> None:
         f"Replacement has the same document location for {rel_key}"
     )
 
+  print(f"  Checking workspace: {shown_key}", flush=True)
   locations = workspace_documents(cfg)
   if new_location and new_location not in locations:
     if pending["add_in_flight"] and not retry_uncertain:
@@ -181,6 +193,7 @@ def finish_pending(cfg: Config, manifest: dict, retry_uncertain: bool) -> None:
       )
     pending["add_in_flight"] = True
     save_manifest(manifest)
+    print(f"  Embedding: {shown_key}", flush=True)
     update_workspace_embeddings(cfg, adds=[new_location], deletes=[])
     pending["add_in_flight"] = False
     save_manifest(manifest)
@@ -190,12 +203,14 @@ def finish_pending(cfg: Config, manifest: dict, retry_uncertain: bool) -> None:
 
   if old_location:
     if old_location in locations:
+      print(f"  Removing previous document from workspace: {shown_key}", flush=True)
       update_workspace_embeddings(cfg, adds=[], deletes=[old_location])
       locations = workspace_documents(cfg)
       if old_location in locations:
         raise RuntimeError(
             f"AnythingLLM did not remove {rel_key}: {old_location}"
         )
+    print(f"  Purging previous document: {shown_key}", flush=True)
     remove_system_documents(cfg, [old_location])
 
   if new:
@@ -240,10 +255,13 @@ def sync(retry_uncertain: bool = False) -> None:
   removed = 0
 
   if pending:
+    shown_key = display_key(pending["rel_key"])
+    print(f"Resuming pending sync: {shown_key}", flush=True)
     was_replacement = bool(pending.get("new") and pending.get("old_location"))
     was_add = bool(pending.get("new") and not pending.get("old_location"))
     was_remove = bool(not pending.get("new"))
     finish_pending(cfg, manifest, retry_uncertain)
+    print(f"Completed pending sync: {shown_key}", flush=True)
     if was_add:
       added += 1
     elif was_replacement:
@@ -251,9 +269,13 @@ def sync(retry_uncertain: bool = False) -> None:
     elif was_remove:
       removed += 1
 
+  print("Discovering Markdown files...", flush=True)
   current_files = discover_markdown()
+  print(f"Found {len(current_files)} Markdown files.", flush=True)
 
-  for rel_key, md_path in current_files.items():
+  for index, (rel_key, md_path) in enumerate(current_files.items(), start=1):
+    shown_key = display_key(rel_key)
+    print(f"Checking [{index}/{len(current_files)}]: {shown_key}", flush=True)
     content = md_path.read_bytes()
     digest = hashlib.sha256(content).hexdigest()
     prev = tracked.get(rel_key)
@@ -261,6 +283,10 @@ def sync(retry_uncertain: bool = False) -> None:
       continue
 
     is_update = prev is not None
+    print(
+        f"  Uploading {'updated' if is_update else 'new'} document: {shown_key}",
+        flush=True,
+    )
     new_loc = upload_md(cfg, md_path, rel_key, content)
     manifest["pending"] = {
         "base_url": cfg.base_url,
@@ -272,6 +298,7 @@ def sync(retry_uncertain: bool = False) -> None:
     }
     save_manifest(manifest)
     finish_pending(cfg, manifest, retry_uncertain=False)
+    print(f"  Completed: {shown_key}", flush=True)
     if is_update:
       updated += 1
     else:
@@ -280,7 +307,9 @@ def sync(retry_uncertain: bool = False) -> None:
   removed_keys = [
       k for k in tracked if k not in current_files and not is_hidden(k)
   ]
-  for rel_key in removed_keys:
+  for index, rel_key in enumerate(removed_keys, start=1):
+    shown_key = display_key(rel_key)
+    print(f"Removing [{index}/{len(removed_keys)}]: {shown_key}", flush=True)
     manifest["pending"] = {
         "base_url": cfg.base_url,
         "workspace": cfg.workspace_slug,
@@ -291,6 +320,7 @@ def sync(retry_uncertain: bool = False) -> None:
     }
     save_manifest(manifest)
     finish_pending(cfg, manifest, retry_uncertain=False)
+    print(f"  Completed removal: {shown_key}", flush=True)
     removed += 1
 
   print(f"Synced: +{added} added, ~{updated} updated, -{removed} removed.")
