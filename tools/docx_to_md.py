@@ -21,7 +21,7 @@ Pipeline (one step; mirrors pptx_to_md.py):
      as paginated by Word's PDF export; pagination follows Word's rendering
      and may differ from other viewers. Word is required.
   3. Assembly: page renders are collected in an end gallery under
-     "## Page images", structurally identical to the PDF/PPTX flows so the
+     "## Page images and analysis", structurally identical to the PDF/PPTX flows so the
      downstream image-analysis tooling works unchanged.
   4. A provenance header (source, date, tool versions, caveats) is prepended.
 
@@ -34,6 +34,8 @@ import importlib.metadata as im
 import os
 import shutil
 import sys
+
+import md_format
 import tempfile
 from datetime import date
 
@@ -197,7 +199,7 @@ def build_header(src_rel, src_hash, media_rel, md_ver, word_ver, pymu_ver, n_ren
         f"> - Figures: {n_rendered} page(s) rendered to `{media_rel}/pNN.png` at "
         f"{DPI} dpi (pNN = page N as paginated by Word's PDF export; pagination "
         "follows Word's rendering and may differ from other viewers), "
-        "listed in the '## Page images' gallery at the end of this file.",
+        "listed in the '## Page images and analysis' gallery at the end of this file.",
         "> - Image analysis model: pending",
         f"> - Caveats: {n_images} inline image(s) appear as `![Picture N]` "
         "placeholders that resolve to no file (the page PNGs are authoritative "
@@ -288,7 +290,7 @@ def main() -> int:
         out = build_header(src_rel, src_hash, media_rel, md_ver, word_ver, pymu_ver,
                            len(gallery), n_images, legacy=(ext == ".doc"))
         out += [""] + text.splitlines()
-        out += ["", "## Page images", ""]
+        out += ["", md_format.HEADING, ""]
         for page_no, fn in gallery:
             out += [f"**Page {page_no}**", "", f"![Page {page_no}](<{media_rel}/{fn}>)", ""]
         print(f"[assemble] text + {len(gallery)} page image(s) in end gallery")

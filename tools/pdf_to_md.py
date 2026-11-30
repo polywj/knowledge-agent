@@ -15,7 +15,7 @@ Pipeline (one step):
       each page render contains everything that page shows. Embedded-image stats
       are probed and reported.
   3. Assembly: every page render is collected in an end gallery under
-      "## Page images". (Inline anchoring on page-number footer lines was
+      "## Page images and analysis". (Inline anchoring on page-number footer lines was
       dropped: it is flaky because not every page carries a number.)
   4. A provenance header (materials-relative source, source SHA-256, converter,
       date, tool versions, caveats) is prepended.
@@ -27,6 +27,8 @@ import hashlib
 import importlib.metadata as im
 import os
 import sys
+
+import md_format
 from datetime import date
 
 WORKSPACE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -83,7 +85,7 @@ def build_header(src_rel: str, src_hash: str, n: int, media_rel: str,
         f"> - Source SHA-256: `{src_hash}`",
         f"> - Converter: `pdf_to_md.py` (markitdown {md_ver} text; PyMuPDF {pymu_ver} page images, 150 dpi)",
         f"> - Converted: {date.today().isoformat()}",
-        f"> - Figures: {n} page(s) rendered to `{media_rel}/pNN.png` at 150 dpi, listed in the '## Page images' gallery at the end of this file.",
+        f"> - Figures: {n} page(s) rendered to `{media_rel}/pNN.png` at 150 dpi, listed in the '## Page images and analysis' gallery at the end of this file.",
         "> - Image analysis model: pending",
         "> - Caveats: figure-internal labels can be mangled in the text layer; the page PNGs are authoritative for figures.",
     ]
@@ -157,7 +159,7 @@ def main() -> int:
     # 3) assemble: text, then every page render in an end gallery
     out = build_header(src_rel, src_hash, n, media_rel, md_ver, pymu_ver)
     out += [""] + text.splitlines()
-    out += ["", "## Page images", ""]
+    out += ["", md_format.HEADING, ""]
     for p in range(1, n + 1):
         out += [f"**Page {p}**", "", f"![Page {p}](<{media_rel}/p{p:02d}.png>)", ""]
     print(f"[assemble] text + {n} page image(s) in end gallery")

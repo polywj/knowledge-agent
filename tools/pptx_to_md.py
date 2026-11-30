@@ -23,7 +23,7 @@ Pipeline (one step; mirrors pdf_to_md.py):
      unknown. Rendering captures vector art and shape groups; embedded pictures
      are only probed for stats. PowerPoint is required.
   3. Assembly: slide renders are collected in an end gallery under
-     "## Page images", structurally identical to the PDF flow so the
+     "## Page images and analysis", structurally identical to the PDF flow so the
      downstream image-analysis tooling works unchanged.
   4. A provenance header (source, date, tool versions, caveats) is prepended.
 
@@ -36,6 +36,8 @@ import importlib.metadata as im
 import os
 import shutil
 import sys
+
+import md_format
 import tempfile
 from datetime import date
 
@@ -209,7 +211,7 @@ def build_header(src_rel, src_hash, n_slides, media_rel, md_ver, pp_ver, pymu_ve
         f"> - Converted: {date.today().isoformat()}",
         f"> - Figures: {n_rendered} PDF page(s) rendered to `{media_rel}/pNN.png` at "
         f"{DPI} dpi ({coverage}), "
-        "listed in the '## Page images' gallery at the end of this file.",
+        "listed in the '## Page images and analysis' gallery at the end of this file.",
         "> - Image analysis model: pending",
         "> - Caveats: markitdown's inline `![Picture N](...)` image references are "
         "placeholders that resolve to no file; figure-internal labels and tables can be "
@@ -316,7 +318,7 @@ def main() -> int:
                            len(gallery), legacy=(ext == ".ppt"),
                            slide_mapping_known=slide_mapping_known)
         out += [""] + text.splitlines()
-        out += ["", "## Page images", ""]
+        out += ["", md_format.HEADING, ""]
         for page_no, fn in gallery:
             label = f"Page {page_no}" if slide_mapping_known else f"PDF page {page_no}"
             out += [f"**{label}**", "", f"![{label}](<{media_rel}/{fn}>)", ""]
