@@ -96,7 +96,7 @@ def update_workspace_embeddings(
       f"{cfg.base_url}/workspace/{cfg.workspace_slug}/update-embeddings",
       headers={**cfg.headers, "Content-Type": "application/json"},
       json={"adds": adds, "deletes": deletes},
-      timeout=300,
+      timeout=1800,
   )
   resp.raise_for_status()
 
