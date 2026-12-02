@@ -5,6 +5,9 @@ Usage:
 
 The default directories are relative to the repository, not the current
 working directory. Relative directory overrides use the current directory.
+The repository's index.html is served at / and /index.html when present.
+Directories under /materials/ serve index.html or index.htm when present.
+Otherwise, directory listings require --list-dirs.
 """
 
 from __future__ import annotations
@@ -31,32 +34,40 @@ EXTRA_MIME_TYPES = {
 
 
 class MaterialsHTTPRequestHandler(SimpleHTTPRequestHandler):
-  """Serves /materials/<rel_path> and /media/<rel_dir>/<name>_media/<file>."""
+  """Serves the root index, materials, and media images."""
 
   def __init__(
       self,
       *args,
       materials_root: Path,
       md_root: Path,
+      workspace_root: Path | None = None,
       allow_directory_listing: bool = False,
       **kwargs,
   ) -> None:
     self.materials_root = materials_root.resolve()
     self.md_root = md_root.resolve()
+    self.workspace_root = (
+        workspace_root or Path(__file__).resolve().parent.parent
+    ).resolve()
     self.allow_directory_listing = allow_directory_listing
     super().__init__(*args, directory=str(self.materials_root), **kwargs)
 
   def _resolve_target(self, raw_path: str) -> tuple[Path, bool] | None:
     """Return (resolved_file_path, is_media) or None if invalid/disallowed."""
     clean_path = unquote(urlsplit(raw_path).path)
+    if clean_path in ("/", "/index.html"):
+      index = (self.workspace_root / "index.html").resolve()
+      if index.is_relative_to(self.workspace_root) and index.is_file():
+        return index, False
+      return None
+
     parts = [p for p in clean_path.split("/") if p and p != "."]
     if not parts or any(p == ".." for p in parts):
       return None
 
     route = parts[0]
     rel_parts = parts[1:]
-    if not rel_parts:
-      return None
 
     if route == "materials":
       candidate = (self.materials_root.joinpath(*rel_parts)).resolve()
@@ -87,32 +98,38 @@ class MaterialsHTTPRequestHandler(SimpleHTTPRequestHandler):
     target, _ = resolved
     return str(target)
 
-  def do_GET(self) -> None:  # noqa: N802
+  def send_head(self):
     resolved = self._resolve_target(self.path)
     if resolved is None:
       self.send_error(HTTPStatus.NOT_FOUND, "Resource not found")
-      return
+      return None
 
     target, is_media = resolved
     if not target.exists():
       self.send_error(HTTPStatus.NOT_FOUND, "File not found")
-      return
+      return None
 
     if target.is_dir():
-      if is_media or not self.allow_directory_listing:
+      if is_media:
         self.send_error(
             HTTPStatus.FORBIDDEN, "Directory listing is disabled"
         )
-        return
+        return None
+      for name in ("index.html", "index.htm"):
+        index = target / name
+        if index.is_file():
+          if not index.resolve().is_relative_to(self.materials_root):
+            self.send_error(HTTPStatus.NOT_FOUND, "Resource not found")
+            return None
+          break
+      else:
+        if not self.allow_directory_listing:
+          self.send_error(
+              HTTPStatus.FORBIDDEN, "Directory listing is disabled"
+          )
+          return None
 
-    super().do_GET()
-
-  def do_HEAD(self) -> None:  # noqa: N802
-    resolved = self._resolve_target(self.path)
-    if resolved is None or not resolved[0].exists():
-      self.send_error(HTTPStatus.NOT_FOUND, "File not found")
-      return
-    super().do_HEAD()
+    return super().send_head()
 
   def guess_type(self, path: str) -> str:
     ext = Path(path).suffix.lower()
@@ -165,6 +182,7 @@ def main() -> None:
       MaterialsHTTPRequestHandler,
       materials_root=args.materials_dir,
       md_root=args.md_dir,
+      workspace_root=workspace,
       allow_directory_listing=args.list_dirs,
   )
   server = ThreadingHTTPServer((args.host, args.port), handler)
