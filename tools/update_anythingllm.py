@@ -6,6 +6,14 @@ they cannot be displayed in the output encoding. If an embedding request has an
 uncertain outcome and its document is not in the workspace, verify the server
 has finished that request before using --retry-uncertain. Purging replaced or
 deleted documents affects all workspaces.
+
+Uploads require a materials-relative source path in the Markdown provenance
+header and use it as docSource. Use --resync to replace all existing uploads,
+including unchanged files. Each use of --resync repeats the full replacement.
+If an upload loses its source metadata, the rejected document is removed;
+failed cleanup is recorded in the manifest and retried on the next run.
+Duplicate filenames require a complete listing of the upload folder to verify
+cleanup.
 """
 
 import argparse
@@ -13,13 +21,16 @@ from dataclasses import dataclass
 import hashlib
 import json
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
+import re
 import sys
 import tempfile
+from urllib.parse import quote
 import requests
 
 MD_ROOT = Path("md")
 MANIFEST_PATH = Path("md/.anythingllm_manifest.json")
+SOURCE_RE = re.compile(r"^> - Source: `([^`\r\n]+)`(?:\s+.*)?$")
 
 
 @dataclass(frozen=True)
@@ -74,12 +85,49 @@ def save_manifest(data: dict) -> None:
       temp_path.unlink(missing_ok=True)
 
 
-def upload_md(cfg: Config, md_path: Path, rel_key: str, content: bytes) -> str:
+def source_path(content: bytes, rel_key: str) -> str:
+  try:
+    lines = content.decode("utf-8-sig").splitlines()
+  except UnicodeDecodeError as error:
+    raise RuntimeError(f"Markdown is not valid UTF-8: {rel_key}") from error
+
+  if not lines or lines[0] != "> **Provenance**":
+    raise RuntimeError(f"Missing provenance header in {rel_key}")
+  sources = []
+  for line in lines[1:]:
+    if not line.startswith(">"):
+      break
+    if line.startswith("> - Source:"):
+      match = SOURCE_RE.fullmatch(line)
+      if not match:
+        raise RuntimeError(f"Invalid provenance source in {rel_key}")
+      sources.append(match.group(1))
+
+  if len(sources) != 1:
+    raise RuntimeError(f"Expected one provenance source in {rel_key}")
+  source = sources[0]
+  path = PurePosixPath(source)
+  if (
+      not source.strip()
+      or "\x00" in source
+      or "\\" in source
+      or path.is_absolute()
+      or PureWindowsPath(source).drive
+      or ".." in path.parts
+      or not path.name
+  ):
+    raise RuntimeError(f"Invalid materials-relative source in {rel_key}: {source}")
+  return source
+
+
+def upload_md(
+    cfg: Config, md_path: Path, rel_key: str, content: bytes, source: str
+) -> tuple[str, bool]:
   resp = requests.post(
       f"{cfg.base_url}/document/upload",
       headers=cfg.headers,
       files={"file": (md_path.name, content, "text/markdown")},
-      data={"metadata": json.dumps({"title": rel_key, "docSource": rel_key})},
+      data={"metadata": json.dumps({"title": rel_key, "docSource": source})},
       timeout=120,
   )
   resp.raise_for_status()
@@ -87,7 +135,19 @@ def upload_md(cfg: Config, md_path: Path, rel_key: str, content: bytes) -> str:
   docs = payload.get("documents") or []
   if not docs or "location" not in docs[0]:
     raise RuntimeError(f"Unexpected upload response for {rel_key}: {payload}")
-  return docs[0]["location"]
+  location = docs[0]["location"]
+  if (
+      not isinstance(location, str)
+      or "\\" in location
+      or len(PurePosixPath(location).parts) != 2
+      or PurePosixPath(location).parts[0] != "custom-documents"
+      or not location.endswith(".json")
+      or str(PurePosixPath(location)) != location
+  ):
+    raise RuntimeError(
+        f"Unexpected upload location for {rel_key}: {location!r}"
+    )
+  return location, docs[0].get("docSource") == source
 
 
 def update_workspace_embeddings(
@@ -159,6 +219,82 @@ def display_key(rel_key: str) -> str:
   if not encoding:
     return rel_key
   return rel_key.encode(encoding, errors="backslashreplace").decode(encoding)
+
+
+def verify_cleanup(cfg: Config, location: str) -> None:
+  path = PurePosixPath(location)
+  resp = requests.get(
+      f"{cfg.base_url}/document/{quote(path.name, safe='')}",
+      headers=cfg.headers,
+      timeout=120,
+  )
+  if resp.status_code == 404:
+    return
+  resp.raise_for_status()
+
+  folder = str(path.parent)
+  resp = requests.get(
+      f"{cfg.base_url}/documents/folder/{quote(folder, safe='')}",
+      headers=cfg.headers,
+      params={"limit": "all"},
+      timeout=120,
+  )
+  resp.raise_for_status()
+  payload = resp.json()
+  if not isinstance(payload, dict):
+    raise RuntimeError(f"Cannot confirm cleanup of {location}: invalid folder listing")
+  documents = payload.get("documents")
+  if (
+      payload.get("folder") != folder
+      or payload.get("error") is not None
+      or not isinstance(documents, list)
+      or type(payload.get("totalCount")) is not int
+      or payload["totalCount"] != len(documents)
+      or payload.get("hasMore") is not False
+      or any(
+          not isinstance(doc, dict)
+          or not isinstance(doc.get("name"), str)
+          or not doc["name"]
+          for doc in documents
+      )
+  ):
+    raise RuntimeError(f"Cannot confirm cleanup of {location}: incomplete folder listing")
+  names = [doc["name"] for doc in documents]
+  if len(set(names)) != len(names):
+    raise RuntimeError(f"Cannot confirm cleanup of {location}: duplicate folder entries")
+  if path.name in names:
+    raise RuntimeError(f"AnythingLLM did not remove rejected upload: {location}")
+
+
+def finish_pending_cleanup(cfg: Config, manifest: dict) -> None:
+  cleanup = manifest.get("pending_cleanup")
+  if not cleanup:
+    return
+  if (
+      cleanup["base_url"] != cfg.base_url
+      or cleanup["workspace"] != cfg.workspace_slug
+  ):
+    raise RuntimeError(
+        "Pending cleanup belongs to a different AnythingLLM server or workspace"
+    )
+
+  location = cleanup["doc_location"]
+  print(f"Cleaning up rejected upload: {display_key(location)}", flush=True)
+  if any(doc.get("doc_location") == location for doc in manifest["docs"].values()):
+    raise RuntimeError(f"Cannot clean up a tracked document: {location}")
+  if location in workspace_documents(cfg):
+    raise RuntimeError(f"Cannot clean up a document in the workspace: {location}")
+
+  try:
+    remove_system_documents(cfg, [location])
+    verify_cleanup(cfg, location)
+  except requests.RequestException as error:
+    raise RuntimeError(
+        f"Could not confirm cleanup of {location}; rerun to retry"
+    ) from error
+
+  del manifest["pending_cleanup"]
+  save_manifest(manifest)
 
 
 def finish_pending(cfg: Config, manifest: dict, retry_uncertain: bool) -> None:
@@ -244,15 +380,17 @@ def discover_markdown() -> dict[str, Path]:
   return files
 
 
-def sync(retry_uncertain: bool = False) -> None:
+def sync(retry_uncertain: bool = False, resync: bool = False) -> None:
   cfg = load_config()
   manifest = load_manifest()
   tracked: dict = manifest["docs"]
+  finish_pending_cleanup(cfg, manifest)
   pending = manifest.get("pending")
 
   added = 0
   updated = 0
   removed = 0
+  resumed_key = None
 
   if pending:
     shown_key = display_key(pending["rel_key"])
@@ -261,6 +399,8 @@ def sync(retry_uncertain: bool = False) -> None:
     was_add = bool(pending.get("new") and not pending.get("old_location"))
     was_remove = bool(not pending.get("new"))
     finish_pending(cfg, manifest, retry_uncertain)
+    if pending.get("new"):
+      resumed_key = pending["rel_key"]
     print(f"Completed pending sync: {shown_key}", flush=True)
     if was_add:
       added += 1
@@ -277,9 +417,12 @@ def sync(retry_uncertain: bool = False) -> None:
     shown_key = display_key(rel_key)
     print(f"Checking [{index}/{len(current_files)}]: {shown_key}", flush=True)
     content = md_path.read_bytes()
+    source = source_path(content, rel_key)
     digest = hashlib.sha256(content).hexdigest()
     prev = tracked.get(rel_key)
-    if prev and prev.get("md_sha256") == digest:
+    if prev and prev.get("md_sha256") == digest and (
+        not resync or (rel_key == resumed_key and prev.get("doc_source") == source)
+    ):
       continue
 
     is_update = prev is not None
@@ -287,12 +430,33 @@ def sync(retry_uncertain: bool = False) -> None:
         f"  Uploading {'updated' if is_update else 'new'} document: {shown_key}",
         flush=True,
     )
-    new_loc = upload_md(cfg, md_path, rel_key, content)
+    new_loc, metadata_preserved = upload_md(cfg, md_path, rel_key, content, source)
+    if not metadata_preserved:
+      manifest["pending_cleanup"] = {
+          "base_url": cfg.base_url,
+          "workspace": cfg.workspace_slug,
+          "doc_location": new_loc,
+      }
+      try:
+        save_manifest(manifest)
+      except OSError as error:
+        raise RuntimeError(
+            f"Could not record cleanup of rejected upload: {new_loc}"
+        ) from error
+      finish_pending_cleanup(cfg, manifest)
+      raise RuntimeError(
+          f"AnythingLLM did not preserve docSource for {rel_key}; "
+          f"the rejected upload was removed: {new_loc}"
+      )
     manifest["pending"] = {
         "base_url": cfg.base_url,
         "workspace": cfg.workspace_slug,
         "rel_key": rel_key,
-        "new": {"md_sha256": digest, "doc_location": new_loc},
+        "new": {
+            "md_sha256": digest,
+            "doc_location": new_loc,
+            "doc_source": source,
+        },
         "old_location": prev.get("doc_location") if prev else None,
         "add_in_flight": False,
     }
@@ -336,6 +500,14 @@ if __name__ == "__main__":
           " has finished"
       ),
   )
+  parser.add_argument(
+      "--resync",
+      action="store_true",
+      help=(
+          "Replace all uploaded documents, including unchanged files; "
+          "purging old documents affects all workspaces"
+      ),
+  )
   args = parser.parse_args()
-  sync(retry_uncertain=args.retry_uncertain)
+  sync(retry_uncertain=args.retry_uncertain, resync=args.resync)
   
