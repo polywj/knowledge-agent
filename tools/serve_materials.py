@@ -1,150 +1,143 @@
-"""Serve materials/ and md/*_media/ over HTTP for source downloads and page images.
+"""Serve an anonymous AnythingLLM chat, source materials, and page images.
 
 Usage:
     python tools/serve_materials.py --host 0.0.0.0 --port 8080
 
 The default directories are relative to the repository, not the current
 working directory. Relative directory overrides use the current directory.
-The repository's index.html is served at / and /index.html when present.
 Directories under /materials/ serve index.html or index.htm when present.
-Otherwise, directory listings require --list-dirs.
+Otherwise, directory listings require --list-dirs. See tools/CHAINLIT.txt.
 """
 
 from __future__ import annotations
 
 import argparse
-from functools import partial
-from http import HTTPStatus
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import html
 import mimetypes
+import os
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+
+try:
+  from .update_anythingllm import load_config
+except ImportError:
+  from update_anythingllm import load_config
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 EXTRA_MIME_TYPES = {
-    ".pptx": (
-        "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-    ),
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
     ".ppt": "application/vnd.ms-powerpoint",
-    ".docx": (
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-    ),
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     ".doc": "application/msword",
+}
+FILE_HEADERS = {
+    "Cache-Control": "public, max-age=3600",
+    "X-Content-Type-Options": "nosniff",
 }
 
 
-class MaterialsHTTPRequestHandler(SimpleHTTPRequestHandler):
-  """Serves the root index, materials, and media images."""
-
-  def __init__(
-      self,
-      *args,
-      materials_root: Path,
-      md_root: Path,
-      workspace_root: Path | None = None,
-      allow_directory_listing: bool = False,
-      **kwargs,
-  ) -> None:
-    self.materials_root = materials_root.resolve()
-    self.md_root = md_root.resolve()
-    self.workspace_root = (
-        workspace_root or Path(__file__).resolve().parent.parent
-    ).resolve()
-    self.allow_directory_listing = allow_directory_listing
-    super().__init__(*args, directory=str(self.materials_root), **kwargs)
-
-  def _resolve_target(self, raw_path: str) -> tuple[Path, bool] | None:
-    """Return (resolved_file_path, is_media) or None if invalid/disallowed."""
-    clean_path = unquote(urlsplit(raw_path).path)
-    if clean_path in ("/", "/index.html"):
-      index = (self.workspace_root / "index.html").resolve()
-      if index.is_relative_to(self.workspace_root) and index.is_file():
-        return index, False
-      return None
-
-    parts = [p for p in clean_path.split("/") if p and p != "."]
-    if not parts or any(p == ".." for p in parts):
-      return None
-
-    route = parts[0]
-    rel_parts = parts[1:]
-
-    if route == "materials":
-      candidate = (self.materials_root.joinpath(*rel_parts)).resolve()
-      if not candidate.is_relative_to(self.materials_root):
-        return None
-      return candidate, False
-
-    if route == "media":
-      # Enforce <rel_dir>/<name>_media/<image_file> under md_root
-      if len(rel_parts) < 2:
-        return None
-      parent_dir_name = rel_parts[-2]
-      if not parent_dir_name.endswith("_media"):
-        return None
-      candidate = (self.md_root.joinpath(*rel_parts)).resolve()
-      if not candidate.is_relative_to(self.md_root):
-        return None
-      if candidate.suffix.lower() not in IMAGE_EXTENSIONS:
-        return None
-      return candidate, True
-
+def resolve_target(
+    raw_path: str, materials_root: Path, md_root: Path
+) -> tuple[Path, bool] | None:
+  """Resolve an allowed materials or page-image URL within its configured root."""
+  clean_path = unquote(urlsplit(raw_path).path)
+  parts = [part for part in clean_path.split("/") if part and part != "."]
+  if not parts or any(part == ".." for part in parts):
     return None
-
-  def translate_path(self, path: str) -> str:
-    resolved = self._resolve_target(path)
-    if resolved is None:
-      return str(self.materials_root / "__forbidden__")
-    target, _ = resolved
-    return str(target)
-
-  def send_head(self):
-    resolved = self._resolve_target(self.path)
-    if resolved is None:
-      self.send_error(HTTPStatus.NOT_FOUND, "Resource not found")
+  route, *relative = parts
+  if route == "materials":
+    root = materials_root
+    is_media = False
+  elif route == "media":
+    if len(relative) < 2 or not relative[-2].endswith("_media"):
       return None
+    root = md_root
+    is_media = True
+  else:
+    return None
+  candidate = root.joinpath(*relative).resolve()
+  if not candidate.is_relative_to(root):
+    return None
+  if is_media and candidate.suffix.lower() not in IMAGE_EXTENSIONS:
+    return None
+  return candidate, is_media
 
+
+def directory_listing(target: Path, request: Request) -> HTMLResponse:
+  try:
+    names = sorted(os.listdir(target), key=str.lower)
+  except OSError as error:
+    raise HTTPException(status_code=404, detail="Directory cannot be listed") from error
+  title = f"Directory listing for {request.url.path}"
+  entries = []
+  for name in names:
+    path = target / name
+    display = name + ("/" if path.is_dir() else "@" if path.is_symlink() else "")
+    link = quote(name, errors="surrogatepass") + ("/" if path.is_dir() else "")
+    entries.append(f'<li><a href="{link}">{html.escape(display)}</a></li>')
+  body = (
+      "<!DOCTYPE HTML><html><head><meta charset=\"utf-8\">"
+      f"<title>{html.escape(title)}</title></head><body>"
+      f"<h1>{html.escape(title)}</h1><hr><ul>{''.join(entries)}</ul><hr></body></html>"
+  )
+  return HTMLResponse(body, headers=FILE_HEADERS)
+
+
+def create_app(materials_root: Path, md_root: Path, list_dirs: bool = False) -> FastAPI:
+  load_config()
+  materials_root = materials_root.resolve()
+  md_root = md_root.resolve()
+  app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+  @app.api_route("/materials", methods=["GET", "HEAD"])
+  @app.api_route("/materials/{relative:path}", methods=["GET", "HEAD"])
+  @app.api_route("/media", methods=["GET", "HEAD"])
+  @app.api_route("/media/{relative:path}", methods=["GET", "HEAD"])
+  def serve_file(request: Request, relative: str = ""):
+    raw_path = request.scope.get("raw_path")
+    path = raw_path.decode("utf-8", errors="replace") if raw_path else request.url.path
+    resolved = resolve_target(path, materials_root, md_root)
+    if resolved is None:
+      raise HTTPException(status_code=404, detail="Resource not found")
     target, is_media = resolved
     if not target.exists():
-      self.send_error(HTTPStatus.NOT_FOUND, "File not found")
-      return None
-
+      raise HTTPException(status_code=404, detail="File not found")
     if target.is_dir():
       if is_media:
-        self.send_error(
-            HTTPStatus.FORBIDDEN, "Directory listing is disabled"
-        )
-        return None
+        raise HTTPException(status_code=403, detail="Directory listing is disabled")
+      index = None
       for name in ("index.html", "index.htm"):
-        index = target / name
-        if index.is_file():
-          if not index.resolve().is_relative_to(self.materials_root):
-            self.send_error(HTTPStatus.NOT_FOUND, "Resource not found")
-            return None
+        candidate = target / name
+        if candidate.is_file():
+          index = candidate.resolve()
+          if not index.is_relative_to(materials_root):
+            raise HTTPException(status_code=404, detail="Resource not found")
           break
-      else:
-        if not self.allow_directory_listing:
-          self.send_error(
-              HTTPStatus.FORBIDDEN, "Directory listing is disabled"
-          )
-          return None
+      if index is None and not list_dirs:
+        raise HTTPException(status_code=403, detail="Directory listing is disabled")
+      if not path.endswith("/"):
+        redirect_path = path if raw_path else quote(request.scope["path"], safe="/")
+        return RedirectResponse(
+            str(request.url.replace(path=redirect_path + "/")),
+            status_code=301,
+            headers=FILE_HEADERS,
+        )
+      if index is None:
+        return directory_listing(target, request)
+      target = index
+    mime = EXTRA_MIME_TYPES.get(target.suffix.lower()) or mimetypes.guess_type(str(target))[0]
+    return FileResponse(
+        target, media_type=mime or "application/octet-stream", headers=FILE_HEADERS
+    )
 
-    return super().send_head()
-
-  def guess_type(self, path: str) -> str:
-    ext = Path(path).suffix.lower()
-    if ext in EXTRA_MIME_TYPES:
-      return EXTRA_MIME_TYPES[ext]
-    guessed, _ = mimetypes.guess_type(path)
-    return guessed or "application/octet-stream"
-
-  def end_headers(self) -> None:
-    self.send_header("Cache-Control", "public, max-age=3600")
-    self.send_header("X-Content-Type-Options", "nosniff")
-    super().end_headers()
-
-  def log_message(self, format: str, *args) -> None:
-    print(f"[http] {self.address_string()} - {format % args}")
+  workspace = Path(__file__).resolve().parent.parent
+  os.environ["CHAINLIT_APP_ROOT"] = str(workspace)
+  from chainlit.utils import mount_chainlit
+  mount_chainlit(app=app, target=str(Path(__file__).with_name("anythingllm_chat.py")), path="/")
+  return app
 
 
 def main() -> None:
@@ -153,24 +146,18 @@ def main() -> None:
   parser.add_argument("--host", default="0.0.0.0", help="Bind address")
   parser.add_argument("--port", type=int, default=8080, help="Listen port")
   parser.add_argument(
-      "--materials-dir",
-      type=Path,
-      default=workspace / "materials",
+      "--materials-dir", type=Path, default=workspace / "materials",
       help="Source materials directory",
   )
   parser.add_argument(
-      "--md-dir",
-      type=Path,
-      default=workspace / "md",
+      "--md-dir", type=Path, default=workspace / "md",
       help="Markdown and *_media directory",
   )
   parser.add_argument(
-      "--list-dirs",
-      action="store_true",
+      "--list-dirs", action="store_true",
       help="Allow directory listings under /materials/",
   )
   args = parser.parse_args()
-
   for option, path in (
       ("--materials-dir", args.materials_dir),
       ("--md-dir", args.md_dir),
@@ -178,24 +165,12 @@ def main() -> None:
     if not path.is_dir():
       parser.error(f"{option} must be an existing directory: {path}")
 
-  handler = partial(
-      MaterialsHTTPRequestHandler,
-      materials_root=args.materials_dir,
-      md_root=args.md_dir,
-      workspace_root=workspace,
-      allow_directory_listing=args.list_dirs,
+  import uvicorn
+  uvicorn.run(
+      create_app(args.materials_dir, args.md_dir, args.list_dirs),
+      host=args.host,
+      port=args.port,
   )
-  server = ThreadingHTTPServer((args.host, args.port), handler)
-  print(
-      f"Serving materials/ at http://{args.host}:{args.port}/materials/ "
-      f"and media at http://{args.host}:{args.port}/media/"
-  )
-  try:
-    server.serve_forever()
-  except KeyboardInterrupt:
-    print("\nShutting down HTTP server.")
-  finally:
-    server.server_close()
 
 
 if __name__ == "__main__":
