@@ -29,6 +29,14 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 MAX_SOURCE_ITEMS = 12
 MAX_CHUNKS_PER_SOURCE = 5
 MAX_EXCERPT_CHARS = 12000
+MAX_SESSION_SOURCES = 200
+MAX_ACTION_LABEL_CHARS = 48
+SOURCE_ACTION_NAME = "open_source"
+SOURCE_ICONS = {
+    "text": "file-text",
+    "pdf": "book-open",
+    "image": "image",
+}
 
 
 def _clean_label(value: str) -> str:
@@ -52,7 +60,7 @@ def _is_allowed_local_origin(parsed) -> bool:
   host = (parsed.hostname or "").lower()
   if not host:
     return False
-  if host == "localhost" or "." not in host:
+  if host == "localhost" or ("." not in host and ":" not in host):
     return True
   try:
     addr = ipaddress.ip_address(host)
@@ -97,6 +105,24 @@ def _normalize_local_url(raw_url: str) -> tuple[str, str, int | None] | None:
   return route, rel_url, page
 
 
+PROVENANCE_SOURCE_RE = re.compile(r"^> - Source: `([^`\r\n]+)`(?:\s+.*)?$")
+
+
+def _extract_provenance_source(text: str) -> str:
+  """Extract materials-relative source path from a leading Provenance header."""
+  lines = text.lstrip("\ufeff").splitlines()
+  if not lines or lines[0].strip() != "> **Provenance**":
+    return ""
+  for line in lines[1:]:
+    if not line.startswith(">"):
+      break
+    if line.startswith("> - Source:"):
+      match = PROVENANCE_SOURCE_RE.fullmatch(line.strip())
+      if match:
+        return match.group(1)
+  return ""
+
+
 def _normalize_doc_source(raw_source: str) -> tuple[str, str, int | None] | None:
   """Normalize an AnythingLLM docSource (materials-relative path or URL)."""
   raw_source = raw_source.strip()
@@ -108,6 +134,8 @@ def _normalize_doc_source(raw_source: str) -> tuple[str, str, int | None] | None
     return None
   parts = [part for part in raw_source.split("/") if part and part != "."]
   if not parts or any(part == ".." for part in parts):
+    return None
+  if not re.search(r"\.[A-Za-z0-9]{1,8}$", parts[-1]):
     return None
   rel_url = "/materials/" + "/".join(quote(part, safe="") for part in parts)
   return "materials", rel_url, None
@@ -154,13 +182,9 @@ def extract_markdown_links(text: str) -> list[tuple[str, str]]:
         index = label_end
         continue
       raw_url = text[url_start + 1:url_end].strip()
-      close_paren = url_end + 1
-      while close_paren < length and text[close_paren] in " \t":
-        close_paren += 1
-      if close_paren >= length or text[close_paren] != ")":
-        index = label_end
-        continue
-      end_pos = close_paren + 1
+      cursor = url_end + 1
+      while cursor < length and text[cursor] in " \t":
+        cursor += 1
     else:
       cursor = url_start
       paren_depth = 0
@@ -179,29 +203,28 @@ def extract_markdown_links(text: str) -> list[tuple[str, str]]:
           break
         cursor += 1
       raw_url = text[url_start:cursor].strip()
-      close_paren = cursor
-      while close_paren < length and text[close_paren] != ")":
-        if text[close_paren] == "\n":
-          break
-        close_paren += 1
-      if close_paren >= length or text[close_paren] != ")":
-        index = label_end
-        continue
-      end_pos = close_paren + 1
+      while cursor < length and text[cursor] not in ")\n":
+        cursor += 1
+    if cursor >= length or text[cursor] != ")":
+      index = label_end
+      continue
     if raw_url:
       links.append((label, raw_url))
-    index = end_pos
+    index = cursor + 1
   return links
 
 
-def _unique_pill_name(prefix: str, start: int, base_content: str, used: set[str]) -> tuple[str, int]:
-  number = start
-  while True:
-    candidate = f"{prefix} {number}"
-    if candidate not in base_content and candidate not in used:
-      used.add(candidate)
-      return candidate, number + 1
-    number += 1
+def _truncate_label(text: str) -> str:
+  if len(text) <= MAX_ACTION_LABEL_CHARS:
+    return text
+  return text[:MAX_ACTION_LABEL_CHARS - 1].rstrip() + "…"
+
+
+def _short_title(label: str) -> str:
+  cleaned = _clean_label(label)
+  if "/" in cleaned:
+    cleaned = cleaned.rsplit("/", 1)[-1]
+  return cleaned or label
 
 
 def _display_name_for_url(rel_url: str, fallback: str = "") -> str:
@@ -224,12 +247,18 @@ def _truncate_excerpt(text: str) -> str:
   return text[:MAX_EXCERPT_CHARS - len(suffix)].rstrip() + suffix
 
 
-def build_source_elements(
-    base_content: str, sources: list[dict]
-) -> tuple[list[cl.Element], str]:
-  """Build Chainlit side-panel elements and a matching Markdown footer."""
+def build_source_entries(base_content: str, sources: list[dict]) -> list[dict]:
+  """Build normalized source preview entries from structured sources and cited links."""
   seen_urls: set[str] = set()
-  candidates: list[dict] = []
+  entries: list[dict] = []
+
+  def add_entry(kind: str, prefix: str, title: str, **extra) -> None:
+    entries.append({
+        "kind": kind,
+        "title": title,
+        "button_label": _truncate_label(f"{prefix}: {_short_title(title)}"),
+        **extra,
+    })
 
   # 1. Group structured AnythingLLM sources by document.
   grouped: dict[str, dict] = {}
@@ -239,8 +268,16 @@ def build_source_elements(
     title = _clean_label(source["title"]) if isinstance(source.get("title"), str) else ""
     doc_source = source.get("docSource") if isinstance(source.get("docSource"), str) else ""
     text = source.get("text") if isinstance(source.get("text"), str) else ""
-    score = source.get("score") if isinstance(source.get("score"), (int, float)) else None
+    if not doc_source and text:
+      doc_source = _extract_provenance_source(text)
+    raw_score = source.get("score")
+    score = raw_score if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool) else None
     normalized = _normalize_doc_source(doc_source) if doc_source else None
+    is_agent_memory = (
+        title == "agent-memory.txt"
+        or source.get("docAuthor") == "@agent"
+        or source.get("url") == "file://embed-via-agent.txt"
+    )
     key = normalized[1] if normalized else (title or text[:80].strip())
     if not key:
       continue
@@ -253,10 +290,13 @@ def build_source_elements(
           "normalized": normalized,
           "chunks": [],
           "best_score": score,
+          "is_agent_memory": is_agent_memory,
       }
       grouped[key] = entry
-    elif score is not None and (entry["best_score"] is None or score > entry["best_score"]):
-      entry["best_score"] = score
+    else:
+      entry["is_agent_memory"] = entry["is_agent_memory"] or is_agent_memory
+      if score is not None and (entry["best_score"] is None or score > entry["best_score"]):
+        entry["best_score"] = score
     stripped_text = text.strip()
     if (
         stripped_text
@@ -265,6 +305,7 @@ def build_source_elements(
     ):
       entry["chunks"].append(stripped_text)
 
+  item_count = 0
   for entry in grouped.values():
     normalized = entry["normalized"]
     rel_url = normalized[1] if normalized else None
@@ -275,19 +316,24 @@ def build_source_elements(
       continue
     if rel_url:
       seen_urls.add(rel_url)
-    candidates.append({
-        "kind": "source",
-        "label": label,
-        "rel_url": rel_url,
-        "page": page,
-        "chunks": entry["chunks"],
-        "best_score": entry["best_score"],
-        "has_pdf": has_pdf,
-    })
+    item_count += 1
+
+    if entry["chunks"]:
+      header_parts = [f"### {label}"]
+      if entry["is_agent_memory"]:
+        header_parts.append("*Warning: User-provided memory (not from the reference library).*")
+      if entry["best_score"] is not None:
+        header_parts.append(f"*Relevance score: {entry['best_score']:.2f}*")
+      if rel_url:
+        header_parts.append(f"[Open source file]({rel_url})")
+      body = _truncate_excerpt("\n\n---\n\n".join(entry["chunks"]))
+      add_entry("text", "Excerpt", label, content="\n\n".join(header_parts) + "\n\n---\n\n" + body)
+    if has_pdf:
+      add_entry("pdf", "PDF", label, url=rel_url, page=page)
 
   # 2. Extract /materials/*.pdf and /media/* links already cited in the answer.
   for link_label, raw_url in extract_markdown_links(base_content):
-    if len(candidates) >= MAX_SOURCE_ITEMS:
+    if item_count >= MAX_SOURCE_ITEMS:
       break
     normalized = _normalize_local_url(raw_url)
     if normalized is None:
@@ -297,64 +343,41 @@ def build_source_elements(
       continue
     if route == "materials" and rel_url.lower().endswith(".pdf"):
       seen_urls.add(rel_url)
-      candidates.append({
-          "kind": "pdf",
-          "label": _display_name_for_url(rel_url, fallback=link_label),
-          "rel_url": rel_url,
-          "page": page,
-      })
+      item_count += 1
+      add_entry("pdf", "PDF", _display_name_for_url(rel_url, fallback=link_label), url=rel_url, page=page)
     elif route == "media":
       seen_urls.add(rel_url)
-      candidates.append({
-          "kind": "image",
-          "label": _display_name_for_url(rel_url, fallback=link_label),
-          "rel_url": rel_url,
-      })
+      item_count += 1
+      add_entry("image", "Image", _display_name_for_url(rel_url, fallback=link_label), url=rel_url)
 
-  if not candidates:
-    return [], ""
+  return entries
 
-  # Avoid colliding with any text in either the answer or the footer labels.
-  avoid_text = base_content + "\n" + "\n".join(item["label"] for item in candidates)
-  elements: list[cl.Element] = []
-  lines: list[str] = []
-  used_names: set[str] = set()
-  excerpt_idx = 1
-  pdf_idx = 1
-  image_idx = 1
 
-  for item in candidates:
-    label = item["label"]
-    if item["kind"] == "source":
-      pills: list[str] = []
-      rel_url = item["rel_url"]
-      if item["chunks"]:
-        name, excerpt_idx = _unique_pill_name("Excerpt", excerpt_idx, avoid_text, used_names)
-        header_parts = [f"### {label}"]
-        if item["best_score"] is not None:
-          header_parts.append(f"*Relevance score: {item['best_score']:.2f}*")
-        if rel_url:
-          header_parts.append(f"[Open source file]({rel_url})")
-        body = _truncate_excerpt("\n\n---\n\n".join(item["chunks"]))
-        snippet = "\n\n".join(header_parts) + "\n\n---\n\n" + body
-        elements.append(cl.Text(name=name, content=snippet, display="side"))
-        pills.append(name)
-      if item["has_pdf"]:
-        name, pdf_idx = _unique_pill_name("PDF", pdf_idx, avoid_text, used_names)
-        elements.append(cl.Pdf(name=name, url=rel_url, page=item["page"], display="side"))
-        pills.append(name)
-      lines.append(f"- {' · '.join(pills)} — {label}")
-    elif item["kind"] == "pdf":
-      name, pdf_idx = _unique_pill_name("PDF", pdf_idx, avoid_text, used_names)
-      elements.append(cl.Pdf(name=name, url=item["rel_url"], page=item["page"], display="side"))
-      lines.append(f"- {name} — {label}")
-    elif item["kind"] == "image":
-      name, image_idx = _unique_pill_name("Image", image_idx, avoid_text, used_names)
-      elements.append(cl.Image(name=name, url=item["rel_url"], display="side"))
-      lines.append(f"- {name} — {label}")
-
-  footer = "\n\n---\n**Sources**\n" + "\n".join(lines)
-  return elements, footer
+def build_source_actions(base_content: str, sources: list[dict]) -> list[cl.Action]:
+  """Store source entries in the session and return on-click Chainlit action pills."""
+  entries = build_source_entries(base_content, sources)
+  if not entries:
+    return []
+  store = cl.user_session.get("anythingllm_sources")
+  if not isinstance(store, dict):
+    store = {}
+    cl.user_session.set("anythingllm_sources", store)
+  actions: list[cl.Action] = []
+  for entry in entries:
+    source_id = str(uuid.uuid4())
+    store[source_id] = entry
+    while len(store) > MAX_SESSION_SOURCES:
+      store.pop(next(iter(store)))
+    actions.append(
+        cl.Action(
+            name=SOURCE_ACTION_NAME,
+            payload={"source_id": source_id},
+            label=entry["button_label"],
+            tooltip=entry["title"],
+            icon=SOURCE_ICONS.get(entry["kind"]),
+        )
+    )
+  return actions
 
 
 class _Limiter:
@@ -373,21 +396,16 @@ def max_concurrent_requests() -> int:
     return DEFAULT_MAX_CONCURRENT
   try:
     value = int(raw)
+    if value >= 1:
+      return value
   except ValueError:
-    logger.warning(
-        "Invalid ANYTHINGLLM_MAX_CONCURRENT=%r; using default %d",
-        raw,
-        DEFAULT_MAX_CONCURRENT,
-    )
-    return DEFAULT_MAX_CONCURRENT
-  if value < 1:
-    logger.warning(
-        "Invalid ANYTHINGLLM_MAX_CONCURRENT=%r; using default %d",
-        raw,
-        DEFAULT_MAX_CONCURRENT,
-    )
-    return DEFAULT_MAX_CONCURRENT
-  return value
+    pass
+  logger.warning(
+      "Invalid ANYTHINGLLM_MAX_CONCURRENT=%r; using default %d",
+      raw,
+      DEFAULT_MAX_CONCURRENT,
+  )
+  return DEFAULT_MAX_CONCURRENT
 
 
 def _get_limiter() -> _Limiter:
@@ -492,7 +510,7 @@ class ReasoningParser:
           emit(char)
           index += 1
           continue
-        if not self.inline_ticks and not self.fence_char and char == "\\":
+        if not self.fence_char and char == "\\":
           self.escaped = True
           emit(char)
           index += 1
@@ -551,7 +569,7 @@ class ReasoningParser:
 
       in_code = (
           not self.in_reasoning
-          and (self.inline_ticks or self.fence_char or self.indented_line
+          and (self.fence_char or self.indented_line
                or (self.line_indent is not None and self.line_indent >= 4))
       )
       if not in_code and char == "<":
@@ -606,6 +624,28 @@ def parse_event(fields: list[str]) -> dict:
 @cl.on_chat_start
 async def on_chat_start() -> None:
   cl.user_session.set("anythingllm_session_id", str(uuid.uuid4()))
+  cl.user_session.set("anythingllm_sources", {})
+
+
+@cl.action_callback(SOURCE_ACTION_NAME)
+async def on_open_source(action: cl.Action) -> None:
+  store = cl.user_session.get("anythingllm_sources")
+  source_id = action.payload.get("source_id") if isinstance(action.payload, dict) else None
+  entry = store.get(source_id) if isinstance(store, dict) and isinstance(source_id, str) else None
+  if not entry:
+    return
+  kind = entry["kind"]
+  title = entry["title"]
+  if kind == "text":
+    element = cl.Text(name=title, content=entry["content"], display="page")
+  elif kind == "pdf":
+    element = cl.Pdf(name=title, url=entry["url"], page=entry.get("page"), display="page")
+  elif kind == "image":
+    element = cl.Image(name=title, url=entry["url"], display="page")
+  else:
+    return
+  await cl.ElementSidebar.set_elements([element], key=str(uuid.uuid4()))
+  await cl.ElementSidebar.set_title(title)
 
 
 @cl.on_message
@@ -744,10 +784,9 @@ async def on_message(message: cl.Message) -> None:
       if file_output:
         notice = "\n\nFiles generated by the AnythingLLM agent are not supported in this interface."
         await output.stream_token(notice)
-      source_elements, source_footer = build_source_elements(output.content, sources)
-      if source_elements:
-        output.elements = [*getattr(output, "elements", []), *source_elements]
-        await output.stream_token(source_footer)
+      source_actions = build_source_actions(output.content, sources)
+      if source_actions:
+        output.actions = [*getattr(output, "actions", []), *source_actions]
       await output.send()
     except (httpx.HTTPError, AnythingLLMError) as error:
       logger.error("AnythingLLM chat failed: %s", error)
