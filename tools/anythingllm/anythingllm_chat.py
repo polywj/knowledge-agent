@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+import ipaddress
 import json
 import logging
 import os
 import re
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlsplit
 import uuid
 from weakref import WeakKeyDictionary
 
@@ -24,6 +25,336 @@ except ModuleNotFoundError as error:
 
 logger = logging.getLogger(__name__)
 DEFAULT_MAX_CONCURRENT = 2
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+MAX_SOURCE_ITEMS = 12
+MAX_CHUNKS_PER_SOURCE = 5
+MAX_EXCERPT_CHARS = 12000
+
+
+def _clean_label(value: str) -> str:
+  return " ".join(value.split())
+
+
+def _is_allowed_local_origin(parsed) -> bool:
+  """Allow relative URLs, private/loopback/single-label hosts, or configured origin."""
+  if not parsed.netloc:
+    return True
+  configured = os.environ.get("ANYTHINGLLM_MATERIALS_ORIGIN", "").strip()
+  if configured:
+    expected = urlsplit(configured)
+    if (
+        expected.scheme
+        and expected.netloc
+        and parsed.scheme.lower() == expected.scheme.lower()
+        and parsed.netloc.lower() == expected.netloc.lower()
+    ):
+      return True
+  host = (parsed.hostname or "").lower()
+  if not host:
+    return False
+  if host == "localhost" or "." not in host:
+    return True
+  try:
+    addr = ipaddress.ip_address(host)
+  except ValueError:
+    return False
+  return addr.is_private or addr.is_loopback or addr.is_link_local
+
+
+def _normalize_local_url(raw_url: str) -> tuple[str, str, int | None] | None:
+  """Return (route, relative_url, page) for safe /materials/ or /media/ URLs."""
+  raw_url = raw_url.strip()
+  if not raw_url:
+    return None
+  parsed = urlsplit(raw_url)
+  if parsed.scheme and parsed.scheme.lower() not in ("http", "https"):
+    return None
+  if not _is_allowed_local_origin(parsed):
+    return None
+  clean_path = unquote(parsed.path)
+  if "\\" in clean_path or "\x00" in clean_path:
+    return None
+  parts = [part for part in clean_path.split("/") if part and part != "."]
+  if len(parts) < 2 or any(part == ".." for part in parts):
+    return None
+  route = parts[0]
+  if route not in ("materials", "media"):
+    return None
+  if route == "media":
+    if len(parts) < 3 or not parts[-2].endswith("_media"):
+      return None
+    suffix = "." + parts[-1].rsplit(".", 1)[-1].lower() if "." in parts[-1] else ""
+    if suffix not in IMAGE_EXTENSIONS:
+      return None
+  page = None
+  if parsed.fragment:
+    match = re.fullmatch(r"page=(\d+)", parsed.fragment, re.IGNORECASE)
+    if match:
+      page_num = int(match.group(1))
+      if page_num >= 1:
+        page = page_num
+  rel_url = "/" + "/".join(quote(part, safe="") for part in parts)
+  return route, rel_url, page
+
+
+def _normalize_doc_source(raw_source: str) -> tuple[str, str, int | None] | None:
+  """Normalize an AnythingLLM docSource (materials-relative path or URL)."""
+  raw_source = raw_source.strip()
+  if not raw_source or "\\" in raw_source or "\x00" in raw_source:
+    return None
+  if raw_source.startswith(("http://", "https://", "/")):
+    return _normalize_local_url(raw_source)
+  if re.match(r"^[A-Za-z]:", raw_source):
+    return None
+  parts = [part for part in raw_source.split("/") if part and part != "."]
+  if not parts or any(part == ".." for part in parts):
+    return None
+  rel_url = "/materials/" + "/".join(quote(part, safe="") for part in parts)
+  return "materials", rel_url, None
+
+
+def extract_markdown_links(text: str) -> list[tuple[str, str]]:
+  """Extract [label](url) links from Markdown, handling balanced parens and <url>."""
+  links: list[tuple[str, str]] = []
+  index = 0
+  length = len(text)
+  while index < length:
+    if text[index] == "\\":
+      index += 2
+      continue
+    if text[index] != "[":
+      index += 1
+      continue
+    label_end = index + 1
+    bracket_depth = 1
+    while label_end < length and bracket_depth > 0:
+      ch = text[label_end]
+      if ch == "\\":
+        label_end += 2
+        continue
+      if ch == "[":
+        bracket_depth += 1
+      elif ch == "]":
+        bracket_depth -= 1
+      elif ch == "\n":
+        break
+      label_end += 1
+    if bracket_depth != 0 or label_end >= length or text[label_end] != "(":
+      index += 1
+      continue
+    label = text[index + 1:label_end - 1].strip()
+    url_start = label_end + 1
+    while url_start < length and text[url_start] in " \t":
+      url_start += 1
+    if url_start >= length:
+      break
+    if text[url_start] == "<":
+      url_end = text.find(">", url_start + 1)
+      if url_end < 0:
+        index = label_end
+        continue
+      raw_url = text[url_start + 1:url_end].strip()
+      close_paren = url_end + 1
+      while close_paren < length and text[close_paren] in " \t":
+        close_paren += 1
+      if close_paren >= length or text[close_paren] != ")":
+        index = label_end
+        continue
+      end_pos = close_paren + 1
+    else:
+      cursor = url_start
+      paren_depth = 0
+      while cursor < length:
+        ch = text[cursor]
+        if ch == "\\":
+          cursor += 2
+          continue
+        if ch == "(":
+          paren_depth += 1
+        elif ch == ")":
+          if paren_depth == 0:
+            break
+          paren_depth -= 1
+        elif ch in " \t\r\n":
+          break
+        cursor += 1
+      raw_url = text[url_start:cursor].strip()
+      close_paren = cursor
+      while close_paren < length and text[close_paren] != ")":
+        if text[close_paren] == "\n":
+          break
+        close_paren += 1
+      if close_paren >= length or text[close_paren] != ")":
+        index = label_end
+        continue
+      end_pos = close_paren + 1
+    if raw_url:
+      links.append((label, raw_url))
+    index = end_pos
+  return links
+
+
+def _unique_pill_name(prefix: str, start: int, base_content: str, used: set[str]) -> tuple[str, int]:
+  number = start
+  while True:
+    candidate = f"{prefix} {number}"
+    if candidate not in base_content and candidate not in used:
+      used.add(candidate)
+      return candidate, number + 1
+    number += 1
+
+
+def _display_name_for_url(rel_url: str, fallback: str = "") -> str:
+  fallback = _clean_label(fallback)
+  parts = [unquote(part) for part in rel_url.split("/") if part]
+  if not parts:
+    return fallback or rel_url
+  if parts[0] == "media" and len(parts) >= 3 and parts[-2].endswith("_media"):
+    doc_name = _clean_label(parts[-2][:-len("_media")])
+    if fallback:
+      return f"{fallback} ({doc_name})"
+    return f"{doc_name} / {_clean_label(parts[-1])}"
+  return fallback or _clean_label(parts[-1])
+
+
+def _truncate_excerpt(text: str) -> str:
+  if len(text) <= MAX_EXCERPT_CHARS:
+    return text
+  suffix = "\n\n... (truncated)"
+  return text[:MAX_EXCERPT_CHARS - len(suffix)].rstrip() + suffix
+
+
+def build_source_elements(
+    base_content: str, sources: list[dict]
+) -> tuple[list[cl.Element], str]:
+  """Build Chainlit side-panel elements and a matching Markdown footer."""
+  seen_urls: set[str] = set()
+  candidates: list[dict] = []
+
+  # 1. Group structured AnythingLLM sources by document.
+  grouped: dict[str, dict] = {}
+  for source in sources:
+    if not isinstance(source, dict):
+      continue
+    title = _clean_label(source["title"]) if isinstance(source.get("title"), str) else ""
+    doc_source = source.get("docSource") if isinstance(source.get("docSource"), str) else ""
+    text = source.get("text") if isinstance(source.get("text"), str) else ""
+    score = source.get("score") if isinstance(source.get("score"), (int, float)) else None
+    normalized = _normalize_doc_source(doc_source) if doc_source else None
+    key = normalized[1] if normalized else (title or text[:80].strip())
+    if not key:
+      continue
+    entry = grouped.get(key)
+    if entry is None:
+      if len(grouped) >= MAX_SOURCE_ITEMS:
+        continue
+      entry = {
+          "title": title,
+          "normalized": normalized,
+          "chunks": [],
+          "best_score": score,
+      }
+      grouped[key] = entry
+    elif score is not None and (entry["best_score"] is None or score > entry["best_score"]):
+      entry["best_score"] = score
+    stripped_text = text.strip()
+    if (
+        stripped_text
+        and len(entry["chunks"]) < MAX_CHUNKS_PER_SOURCE
+        and stripped_text not in entry["chunks"]
+    ):
+      entry["chunks"].append(stripped_text)
+
+  for entry in grouped.values():
+    normalized = entry["normalized"]
+    rel_url = normalized[1] if normalized else None
+    page = normalized[2] if normalized else None
+    label = entry["title"] or (_display_name_for_url(rel_url) if rel_url else "Source")
+    has_pdf = bool(rel_url and rel_url.lower().endswith(".pdf"))
+    if not entry["chunks"] and not has_pdf:
+      continue
+    if rel_url:
+      seen_urls.add(rel_url)
+    candidates.append({
+        "kind": "source",
+        "label": label,
+        "rel_url": rel_url,
+        "page": page,
+        "chunks": entry["chunks"],
+        "best_score": entry["best_score"],
+        "has_pdf": has_pdf,
+    })
+
+  # 2. Extract /materials/*.pdf and /media/* links already cited in the answer.
+  for link_label, raw_url in extract_markdown_links(base_content):
+    if len(candidates) >= MAX_SOURCE_ITEMS:
+      break
+    normalized = _normalize_local_url(raw_url)
+    if normalized is None:
+      continue
+    route, rel_url, page = normalized
+    if rel_url in seen_urls:
+      continue
+    if route == "materials" and rel_url.lower().endswith(".pdf"):
+      seen_urls.add(rel_url)
+      candidates.append({
+          "kind": "pdf",
+          "label": _display_name_for_url(rel_url, fallback=link_label),
+          "rel_url": rel_url,
+          "page": page,
+      })
+    elif route == "media":
+      seen_urls.add(rel_url)
+      candidates.append({
+          "kind": "image",
+          "label": _display_name_for_url(rel_url, fallback=link_label),
+          "rel_url": rel_url,
+      })
+
+  if not candidates:
+    return [], ""
+
+  # Avoid colliding with any text in either the answer or the footer labels.
+  avoid_text = base_content + "\n" + "\n".join(item["label"] for item in candidates)
+  elements: list[cl.Element] = []
+  lines: list[str] = []
+  used_names: set[str] = set()
+  excerpt_idx = 1
+  pdf_idx = 1
+  image_idx = 1
+
+  for item in candidates:
+    label = item["label"]
+    if item["kind"] == "source":
+      pills: list[str] = []
+      rel_url = item["rel_url"]
+      if item["chunks"]:
+        name, excerpt_idx = _unique_pill_name("Excerpt", excerpt_idx, avoid_text, used_names)
+        header_parts = [f"### {label}"]
+        if item["best_score"] is not None:
+          header_parts.append(f"*Relevance score: {item['best_score']:.2f}*")
+        if rel_url:
+          header_parts.append(f"[Open source file]({rel_url})")
+        body = _truncate_excerpt("\n\n---\n\n".join(item["chunks"]))
+        snippet = "\n\n".join(header_parts) + "\n\n---\n\n" + body
+        elements.append(cl.Text(name=name, content=snippet, display="side"))
+        pills.append(name)
+      if item["has_pdf"]:
+        name, pdf_idx = _unique_pill_name("PDF", pdf_idx, avoid_text, used_names)
+        elements.append(cl.Pdf(name=name, url=rel_url, page=item["page"], display="side"))
+        pills.append(name)
+      lines.append(f"- {' · '.join(pills)} — {label}")
+    elif item["kind"] == "pdf":
+      name, pdf_idx = _unique_pill_name("PDF", pdf_idx, avoid_text, used_names)
+      elements.append(cl.Pdf(name=name, url=item["rel_url"], page=item["page"], display="side"))
+      lines.append(f"- {name} — {label}")
+    elif item["kind"] == "image":
+      name, image_idx = _unique_pill_name("Image", image_idx, avoid_text, used_names)
+      elements.append(cl.Image(name=name, url=item["rel_url"], display="side"))
+      lines.append(f"- {name} — {label}")
+
+  footer = "\n\n---\n**Sources**\n" + "\n".join(lines)
+  return elements, footer
 
 
 class _Limiter:
@@ -305,6 +636,7 @@ async def on_message(message: cl.Message) -> None:
     reasoning = None
     activity = None
     thoughts = []
+    sources: list[dict] = []
     output_started = False
     completed = False
     file_output = False
@@ -394,6 +726,8 @@ async def on_message(message: cl.Message) -> None:
               content = text
             elif kind == "fileDownload":
               file_output = True
+            if isinstance(event.get("sources"), list) and event["sources"]:
+              sources = [item for item in event["sources"] if isinstance(item, dict)]
             if event.get("outputs"):
               file_output = True
             if event.get("close") is True or kind == "finalizeResponseStream":
@@ -410,6 +744,10 @@ async def on_message(message: cl.Message) -> None:
       if file_output:
         notice = "\n\nFiles generated by the AnythingLLM agent are not supported in this interface."
         await output.stream_token(notice)
+      source_elements, source_footer = build_source_elements(output.content, sources)
+      if source_elements:
+        output.elements = [*getattr(output, "elements", []), *source_elements]
+        await output.stream_token(source_footer)
       await output.send()
     except (httpx.HTTPError, AnythingLLMError) as error:
       logger.error("AnythingLLM chat failed: %s", error)
