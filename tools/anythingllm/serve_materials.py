@@ -1,7 +1,7 @@
 """Serve an anonymous AnythingLLM chat, source materials, and page images.
 
 Usage:
-    python tools/serve_materials.py --host 0.0.0.0 --port 8080
+    python tools/anythingllm/serve_materials.py --host 0.0.0.0 --port 8080
 
 The default directories are relative to the repository, not the current
 working directory. Relative directory overrides use the current directory.
@@ -133,7 +133,7 @@ def create_app(materials_root: Path, md_root: Path, list_dirs: bool = False) -> 
         target, media_type=mime or "application/octet-stream", headers=FILE_HEADERS
     )
 
-  workspace = Path(__file__).resolve().parent.parent
+  workspace = Path(__file__).resolve().parent.parent.parent
   os.environ["CHAINLIT_APP_ROOT"] = str(workspace)
   from chainlit.utils import mount_chainlit
   mount_chainlit(app=app, target=str(Path(__file__).with_name("anythingllm_chat.py")), path="/")
@@ -142,7 +142,7 @@ def create_app(materials_root: Path, md_root: Path, list_dirs: bool = False) -> 
 
 def main() -> None:
   parser = argparse.ArgumentParser(description=__doc__)
-  workspace = Path(__file__).resolve().parent.parent
+  workspace = Path(__file__).resolve().parent.parent.parent
   parser.add_argument("--host", default="0.0.0.0", help="Bind address")
   parser.add_argument("--port", type=int, default=8080, help="Listen port")
   parser.add_argument(

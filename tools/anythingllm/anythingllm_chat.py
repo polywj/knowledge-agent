@@ -2,24 +2,71 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 import json
 import logging
+import os
 import re
 from urllib.parse import quote
 import uuid
+from weakref import WeakKeyDictionary
 
 import chainlit as cl
 import httpx
 
 try:
-  from tools.update_anythingllm import load_config
+  from tools.anythingllm.update_anythingllm import load_config
 except ModuleNotFoundError as error:
-  if error.name != "tools":
+  if error.name not in ("tools", "tools.anythingllm"):
     raise
   from update_anythingllm import load_config
 
 logger = logging.getLogger(__name__)
+DEFAULT_MAX_CONCURRENT = 2
+
+
+class _Limiter:
+  def __init__(self, limit: int):
+    self.limit = limit
+    self.semaphore = asyncio.Semaphore(limit)
+    self.active_sessions: set[str] = set()
+
+
+_limiters: WeakKeyDictionary[asyncio.AbstractEventLoop, _Limiter] = WeakKeyDictionary()
+
+
+def max_concurrent_requests() -> int:
+  raw = os.environ.get("ANYTHINGLLM_MAX_CONCURRENT", "").strip()
+  if not raw:
+    return DEFAULT_MAX_CONCURRENT
+  try:
+    value = int(raw)
+  except ValueError:
+    logger.warning(
+        "Invalid ANYTHINGLLM_MAX_CONCURRENT=%r; using default %d",
+        raw,
+        DEFAULT_MAX_CONCURRENT,
+    )
+    return DEFAULT_MAX_CONCURRENT
+  if value < 1:
+    logger.warning(
+        "Invalid ANYTHINGLLM_MAX_CONCURRENT=%r; using default %d",
+        raw,
+        DEFAULT_MAX_CONCURRENT,
+    )
+    return DEFAULT_MAX_CONCURRENT
+  return value
+
+
+def _get_limiter() -> _Limiter:
+  loop = asyncio.get_running_loop()
+  limit = max_concurrent_requests()
+  limiter = _limiters.get(loop)
+  if limiter is None or (limiter.limit != limit and not limiter.active_sessions):
+    limiter = _Limiter(limit)
+    _limiters[loop] = limiter
+  return limiter
 
 
 class AnythingLLMError(Exception):
@@ -238,124 +285,148 @@ async def on_message(message: cl.Message) -> None:
     await cl.Message(content="Unable to start this chat. Please start a new chat.").send()
     return
 
-  config = load_config()
-  url = f"{config.base_url}/workspace/{quote(config.workspace_slug, safe='')}/stream-chat"
-  output = cl.Message(content="")
-  content = ""
-  parser = ReasoningParser()
-  reasoning = None
-  activity = None
-  thoughts = []
-  output_started = False
-  completed = False
-  file_output = False
+  limiter = _get_limiter()
+  if session_id in limiter.active_sessions:
+    await cl.Message(
+        content="A previous request is still running in this chat. Please wait for it to finish."
+    ).send()
+    return
 
-  async def ensure_output() -> None:
-    nonlocal output_started
-    if not output_started:
-      await output.send()
-      output_started = True
-
-  async def display(parts: list[tuple[bool, str]]) -> None:
-    nonlocal output_started, reasoning
-    for is_reasoning, text in parts:
-      if is_reasoning:
-        if reasoning is None:
-          await ensure_output()
-          reasoning = cl.Step(
-              name="Reasoning", type="tool", parent_id=output.id, default_open=False
-          )
-        await reasoning.stream_token(text)
-      else:
-        await output.stream_token(text)
-        output_started = True
-
-  async def display_thought(thought: str) -> None:
-    nonlocal activity
-    if activity is None:
-      await ensure_output()
-      activity = cl.Step(
-          name="Agent activity", type="tool", parent_id=output.id, default_open=False
-      )
-    await activity.stream_token(("\n\n" if thoughts else "") + thought)
-    thoughts.append(thought)
-
+  limiter.active_sessions.add(session_id)
+  acquired = False
+  queue_notice = None
   try:
-    timeout = httpx.Timeout(connect=10, read=300, write=30, pool=10)
-    async with httpx.AsyncClient(timeout=timeout) as client:
-      async with client.stream(
-          "POST", url, headers=config.headers,
-          json={"message": message.content, "mode": "automatic", "sessionId": session_id},
-      ) as response:
-        response.raise_for_status()
-        async for event in events(response):
-          if event.get("error") or event.get("type") == "abort":
-            raise AnythingLLMError(f"AnythingLLM rejected the request: {event.get('error')}")
-          kind = event.get("type")
-          text = event.get("textResponse")
-          if kind == "agentThought":
-            thought = event.get("thought")
-            if isinstance(thought, str) and thought.strip():
-              await display_thought(thought)
-            else:
-              logger.warning("AnythingLLM sent an invalid or empty agent activity event")
-          elif kind == "textResponseChunk" and isinstance(text, str) and text:
-            content += text
-            await display(parser.feed(text))
-          elif kind in ("textResponse", "finalizeResponseStream") and isinstance(text, str):
-            if text.startswith(content):
-              await display(parser.feed(text[len(content):]))
-            elif text != content:
-              if reasoning is not None:
-                await reasoning.remove()
-                reasoning = None
-              parser = ReasoningParser()
-              if output_started:
-                output.content = ""
-                await output.update()
-              await display(parser.feed(text))
-            content = text
-          elif kind == "fileDownload":
-            file_output = True
-          if kind == "finalizeResponseStream" and isinstance(event.get("thoughts"), list):
-            final_thoughts = event["thoughts"]
-            if any(not isinstance(item, str) or not item.strip() for item in final_thoughts):
-              logger.warning("AnythingLLM sent invalid agent activity in its final response")
-              final_thoughts = [
-                  item for item in final_thoughts if isinstance(item, str) and item.strip()
-              ]
-            if final_thoughts[:len(thoughts)] == thoughts:
-              for thought in final_thoughts[len(thoughts):]:
+    config = load_config()
+    url = f"{config.base_url}/workspace/{quote(config.workspace_slug, safe='')}/stream-chat"
+    output = cl.Message(content="")
+    step_parent_id = getattr(output, "parent_id", None)
+    content = ""
+    parser = ReasoningParser()
+    reasoning = None
+    activity = None
+    thoughts = []
+    output_started = False
+    completed = False
+    file_output = False
+
+    async def display(parts: list[tuple[bool, str]]) -> None:
+      nonlocal output_started, reasoning
+      for is_reasoning, text in parts:
+        if is_reasoning:
+          if reasoning is None:
+            reasoning = cl.Step(
+                name="Reasoning", type="tool", parent_id=step_parent_id, default_open=False
+            )
+          await reasoning.stream_token(text)
+        else:
+          await output.stream_token(text)
+          output_started = True
+
+    async def display_thought(thought: str) -> None:
+      nonlocal activity
+      if activity is None:
+        activity = cl.Step(
+            name="Agent activity", type="tool", parent_id=step_parent_id, default_open=False
+        )
+      await activity.stream_token(("\n\n" if thoughts else "") + thought)
+      thoughts.append(thought)
+
+    if limiter.semaphore.locked():
+      notice = cl.Message(content="Server is busy. Waiting for an available slot...")
+      await notice.send()
+      queue_notice = notice
+    await limiter.semaphore.acquire()
+    acquired = True
+    if queue_notice is not None:
+      await queue_notice.remove()
+      queue_notice = None
+
+    try:
+      timeout = httpx.Timeout(connect=10, read=1800, write=30, pool=10)
+      async with httpx.AsyncClient(timeout=timeout) as client:
+        async with client.stream(
+            "POST", url, headers=config.headers,
+            json={"message": message.content, "mode": "automatic", "sessionId": session_id},
+        ) as response:
+          response.raise_for_status()
+          async for event in events(response):
+            if event.get("error") or event.get("type") == "abort":
+              raise AnythingLLMError(f"AnythingLLM rejected the request: {event.get('error')}")
+            kind = event.get("type")
+            text = event.get("textResponse")
+            if kind == "finalizeResponseStream" and isinstance(event.get("thoughts"), list):
+              final_thoughts = event["thoughts"]
+              if any(not isinstance(item, str) or not item.strip() for item in final_thoughts):
+                logger.warning("AnythingLLM sent invalid agent activity in its final response")
+                final_thoughts = [
+                    item for item in final_thoughts if isinstance(item, str) and item.strip()
+                ]
+              if final_thoughts[:len(thoughts)] == thoughts:
+                for thought in final_thoughts[len(thoughts):]:
+                  await display_thought(thought)
+              elif final_thoughts and activity is not None:
+                logger.warning("AnythingLLM's final agent activity differed from the stream")
+                thoughts = final_thoughts
+                activity.output = "\n\n".join(thoughts)
+                await activity.update()
+            if kind == "agentThought":
+              thought = event.get("thought")
+              if isinstance(thought, str) and thought.strip():
                 await display_thought(thought)
-            elif final_thoughts and activity is not None:
-              logger.warning("AnythingLLM's final agent activity differed from the stream")
-              thoughts = final_thoughts
-              activity.output = "\n\n".join(thoughts)
-              await activity.update()
-          if event.get("outputs"):
-            file_output = True
-          if event.get("close") is True or kind == "finalizeResponseStream":
-            completed = True
-    if not completed:
-      raise AnythingLLMError("AnythingLLM stream ended before completion")
-    await display(parser.finish())
-    if reasoning is not None:
-      await reasoning.send()
-    if activity is not None:
-      await activity.send()
-    if not output.content and not file_output:
-      raise AnythingLLMError("AnythingLLM returned an empty response")
-    if file_output:
-      notice = "\n\nFiles generated by the AnythingLLM agent are not supported in this interface."
-      await output.stream_token(notice)
-    await output.send()
-  except (httpx.HTTPError, AnythingLLMError) as error:
-    logger.error("AnythingLLM chat failed: %s", error)
-    await display(parser.finish())
-    if reasoning is not None and reasoning.streaming:
-      await reasoning.send()
-    if activity is not None and activity.streaming:
-      await activity.send()
-    if output_started:
+              else:
+                logger.warning("AnythingLLM sent an invalid or empty agent activity event")
+            elif kind == "textResponseChunk" and isinstance(text, str) and text:
+              content += text
+              await display(parser.feed(text))
+            elif kind in ("textResponse", "finalizeResponseStream") and isinstance(text, str):
+              if text.startswith(content):
+                await display(parser.feed(text[len(content):]))
+              elif text != content:
+                if reasoning is not None:
+                  await reasoning.remove()
+                  reasoning = None
+                parser = ReasoningParser()
+                if output_started:
+                  await output.remove()
+                  output = cl.Message(content="")
+                  output_started = False
+                await display(parser.feed(text))
+              content = text
+            elif kind == "fileDownload":
+              file_output = True
+            if event.get("outputs"):
+              file_output = True
+            if event.get("close") is True or kind == "finalizeResponseStream":
+              completed = True
+      if not completed:
+        raise AnythingLLMError("AnythingLLM stream ended before completion")
+      await display(parser.finish())
+      if reasoning is not None:
+        await reasoning.send()
+      if activity is not None:
+        await activity.send()
+      if not output.content and not file_output:
+        raise AnythingLLMError("AnythingLLM returned an empty response")
+      if file_output:
+        notice = "\n\nFiles generated by the AnythingLLM agent are not supported in this interface."
+        await output.stream_token(notice)
       await output.send()
-    await cl.Message(content="AnythingLLM could not complete the response. Check the server logs.").send()
+    except (httpx.HTTPError, AnythingLLMError) as error:
+      logger.error("AnythingLLM chat failed: %s", error)
+      await display(parser.finish())
+      if reasoning is not None and reasoning.streaming:
+        await reasoning.send()
+      if activity is not None and activity.streaming:
+        await activity.send()
+      if output_started:
+        await output.send()
+      await cl.Message(content="AnythingLLM could not complete the response. Check the server logs.").send()
+  finally:
+    if acquired:
+      limiter.semaphore.release()
+    limiter.active_sessions.discard(session_id)
+    if queue_notice is not None:
+      try:
+        await queue_notice.remove()
+      except Exception as error:
+        logger.debug("Failed to remove queue notice: %s", error)
