@@ -68,6 +68,36 @@ def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
   return row is not None
 
 
+def _quote_ident(ident: str) -> str:
+  return '"' + ident.replace('"', '""') + '"'
+
+
+def _sqlite_columns(conn: sqlite3.Connection, table_name: str) -> dict[str, str]:
+  """Return {lowercase_name: actual_name} for columns in a SQLite table."""
+  rows = conn.execute(f"PRAGMA table_info({_quote_ident(table_name)})").fetchall()
+  return {str(row["name"]).lower(): str(row["name"]) for row in rows}
+
+
+def _pick_column(
+    columns: dict[str, str], candidates: tuple[str, ...]
+) -> str | None:
+  for candidate in candidates:
+    actual = columns.get(candidate.lower())
+    if actual is not None:
+      return actual
+  return None
+
+
+def _list_lancedb_tables(db: Any) -> list[str]:
+  if hasattr(db, "list_tables"):
+    response = db.list_tables()
+    names = list(response)
+    if names and not isinstance(names[0], str) and hasattr(response, "tables"):
+      return [str(name) for name in response.tables]
+    return [str(name) for name in names]
+  return [str(name) for name in db.table_names()]
+
+
 def _table_columns(table: Any) -> set[str]:
   schema = getattr(table, "schema", None)
   names = getattr(schema, "names", None)
@@ -93,7 +123,7 @@ def list_rag_memories(
     return []
   lancedb = _load_lancedb()
   db = lancedb.connect(str(lancedb_dir))
-  table_names = list(db.table_names())
+  table_names = _list_lancedb_tables(db)
   if workspace:
     table_names = [name for name in table_names if name == workspace]
 
@@ -131,34 +161,73 @@ def list_personalization_memories(
   with closing(_connect_sqlite(db_path, readonly=True)) as conn:
     if not _table_exists(conn, "memories"):
       return []
-    has_workspaces = _table_exists(conn, "workspaces")
-    if has_workspaces:
-      query = """
-        SELECT m.id, m.scope, m.userId, m.workspaceId, w.slug AS workspaceSlug,
-               m.content, m.createdAt
-        FROM memories m
-        LEFT JOIN workspaces w ON w.id = m.workspaceId
-        ORDER BY m.id ASC
-      """
+    mem_cols = _sqlite_columns(conn, "memories")
+    id_col = _pick_column(mem_cols, ("id",))
+    if id_col is None:
+      return []
+    scope_col = _pick_column(mem_cols, ("scope",))
+    user_col = _pick_column(mem_cols, ("user_id", "userId"))
+    ws_id_col = _pick_column(mem_cols, ("workspace_id", "workspaceId"))
+    ws_slug_col = _pick_column(mem_cols, ("workspace_slug", "workspaceSlug"))
+    content_col = _pick_column(mem_cols, ("content", "text", "memory", "value"))
+    created_col = _pick_column(
+        mem_cols, ("created_at", "createdAt", "updated_at", "updatedAt")
+    )
+
+    ws_cols = (
+        _sqlite_columns(conn, "workspaces")
+        if _table_exists(conn, "workspaces")
+        else {}
+    )
+    ws_pk_col = _pick_column(ws_cols, ("id",))
+    ws_table_slug_col = _pick_column(ws_cols, ("slug",))
+    join_workspaces = bool(ws_id_col and ws_pk_col and ws_table_slug_col)
+
+    def m_expr(col: str | None) -> str:
+      return f"m.{_quote_ident(col)}" if col else "NULL"
+
+    if join_workspaces:
+      slug_expr = f"w.{_quote_ident(ws_table_slug_col)}"
+      join_sql = (
+          f"LEFT JOIN workspaces w "
+          f"ON w.{_quote_ident(ws_pk_col)} = m.{_quote_ident(ws_id_col)}"
+      )
+    elif ws_slug_col:
+      slug_expr = f"m.{_quote_ident(ws_slug_col)}"
+      join_sql = ""
     else:
-      query = """
-        SELECT id, scope, userId, workspaceId, NULL AS workspaceSlug,
-               content, createdAt
-        FROM memories
-        ORDER BY id ASC
-      """
+      slug_expr = "NULL"
+      join_sql = ""
+
+    query = f"""
+      SELECT {m_expr(id_col)} AS id,
+             {m_expr(scope_col)} AS scope,
+             {m_expr(user_col)} AS user_id,
+             {m_expr(ws_id_col)} AS workspace_id,
+             {slug_expr} AS workspace_slug,
+             {m_expr(content_col)} AS content,
+             {m_expr(created_col)} AS created_at
+      FROM memories m
+      {join_sql}
+      ORDER BY m.{_quote_ident(id_col)} ASC
+    """
     results: list[dict[str, Any]] = []
     for row in conn.execute(query):
-      slug = row["workspaceSlug"]
+      slug = row["workspace_slug"]
+      scope = row["scope"] or (
+          "workspace"
+          if (slug or row["workspace_id"] is not None)
+          else ("global" if ws_id_col is not None else "")
+      )
       if workspace and slug != workspace:
         continue
       results.append({
           "store": "personalization",
-          "workspace": slug or (row["scope"] or ""),
+          "workspace": slug or scope or "",
           "id": str(row["id"]),
-          "scope": row["scope"] or "",
-          "user_id": row["userId"],
-          "created_at": str(row["createdAt"] or ""),
+          "scope": scope,
+          "user_id": row["user_id"],
+          "created_at": str(row["created_at"] or ""),
           "text": row["content"] or "",
       })
     return results
@@ -216,11 +285,14 @@ def delete_memories(
       ):
         with closing(_connect_sqlite(db_path, readonly=False)) as conn:
           if _table_exists(conn, "document_vectors"):
-            conn.executemany(
-                "DELETE FROM document_vectors WHERE vectorId = ?",
-                [(vid,) for vid in vector_ids_to_clean],
-            )
-            conn.commit()
+            dv_cols = _sqlite_columns(conn, "document_vectors")
+            vec_col = _pick_column(dv_cols, ("vectorId", "vector_id"))
+            if vec_col is not None:
+              conn.executemany(
+                  f"DELETE FROM document_vectors WHERE {_quote_ident(vec_col)} = ?",
+                  [(vid,) for vid in vector_ids_to_clean],
+              )
+              conn.commit()
 
   if (
       kind in ("all", "personalization")
@@ -228,20 +300,24 @@ def delete_memories(
       and db_path is not None
       and db_path.is_file()
   ):
-    remaining_int_ids = [
-        item for item in requested if item not in found_ids and item.isdigit()
-    ]
-    if remaining_int_ids:
+    remaining_ids = [item for item in requested if item not in found_ids]
+    if remaining_ids:
       pers_rows = list_personalization_memories(db_path, workspace=workspace)
-      matched = [row for row in pers_rows if row["id"] in remaining_int_ids]
+      matched = [row for row in pers_rows if row["id"] in remaining_ids]
       if matched:
         if not dry_run:
           with closing(_connect_sqlite(db_path, readonly=False)) as conn:
-            conn.executemany(
-                "DELETE FROM memories WHERE id = ?",
-                [(int(row["id"]),) for row in matched],
-            )
-            conn.commit()
+            mem_cols = _sqlite_columns(conn, "memories")
+            id_col = _pick_column(mem_cols, ("id",))
+            if id_col is not None:
+              conn.executemany(
+                  f"DELETE FROM memories WHERE {_quote_ident(id_col)} = ?",
+                  [
+                      (int(row["id"]) if row["id"].isdigit() else row["id"],)
+                      for row in matched
+                  ],
+              )
+              conn.commit()
         for row in matched:
           found_ids.add(row["id"])
           deleted.append(row)
