@@ -12,6 +12,7 @@ Otherwise, directory listings require --list-dirs. See tools/CHAINLIT.txt.
 from __future__ import annotations
 
 import argparse
+import copy
 import html
 import mimetypes
 import os
@@ -140,6 +141,18 @@ def create_app(materials_root: Path, md_root: Path, list_dirs: bool = False) -> 
   return app
 
 
+def build_log_config() -> dict:
+  import uvicorn.config
+  log_config = copy.deepcopy(uvicorn.config.LOGGING_CONFIG)
+  log_config["formatters"]["default"]["fmt"] = "%(asctime)s %(levelprefix)s %(message)s"
+  log_config["formatters"]["default"]["datefmt"] = "%Y-%m-%d %H:%M:%S"
+  log_config["formatters"]["access"]["fmt"] = (
+      '%(asctime)s %(levelprefix)s %(client_addr)s - "%(request_line)s" %(status_code)s'
+  )
+  log_config["formatters"]["access"]["datefmt"] = "%Y-%m-%d %H:%M:%S"
+  return log_config
+
+
 def main() -> None:
   parser = argparse.ArgumentParser(description=__doc__)
   workspace = Path(__file__).resolve().parent.parent.parent
@@ -170,6 +183,7 @@ def main() -> None:
       create_app(args.materials_dir, args.md_dir, args.list_dirs),
       host=args.host,
       port=args.port,
+      log_config=build_log_config(),
   )
 
 

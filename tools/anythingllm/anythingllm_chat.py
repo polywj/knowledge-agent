@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from datetime import datetime, timezone
 import ipaddress
 import json
 import logging
 import os
 import re
+import time
+import unicodedata
 from urllib.parse import quote, unquote, urlsplit
 import uuid
 from weakref import WeakKeyDictionary
@@ -31,6 +34,12 @@ MAX_CHUNKS_PER_SOURCE = 5
 MAX_EXCERPT_CHARS = 12000
 MAX_SESSION_SOURCES = 200
 MAX_ACTION_LABEL_CHARS = 48
+ACTIVITY_STEP_NAME = "Agent activity"
+REASONING_STEP_NAME = "Reasoning"
+MAX_STEP_PREVIEW_COLS = 60
+REASONING_PREVIEW_INTERVAL = 0.35
+_PREVIEW_TAIL_SCAN_CHARS = 2000
+_LEADING_MD_RE = re.compile(r"^(?:(?:#{1,6}|[>+*-]|\d+[.)])\s+)+")
 SOURCE_ACTION_NAME = "open_source"
 SOURCE_ICONS = {
     "text": "file-text",
@@ -41,6 +50,97 @@ SOURCE_ICONS = {
 
 def _clean_label(value: str) -> str:
   return " ".join(value.split())
+
+
+def _utc_now() -> str:
+  return datetime.now(timezone.utc).replace(tzinfo=None).isoformat() + "Z"
+
+
+def _char_cols(ch: str) -> int:
+  return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def _display_cols(text: str) -> int:
+  return sum(_char_cols(ch) for ch in text)
+
+
+def _clean_preview_text(text: str) -> str:
+  cleaned = " ".join(text.split())
+  cleaned = _LEADING_MD_RE.sub("", cleaned)
+  cleaned = cleaned.replace("**", "").replace("`", "")
+  return " ".join(cleaned.split())
+
+
+def _truncate_head(text: str, max_cols: int = MAX_STEP_PREVIEW_COLS) -> str:
+  if _display_cols(text) <= max_cols:
+    return text
+  limit = max(1, max_cols - 1)
+  cols = 0
+  end = 0
+  for idx, ch in enumerate(text):
+    w = _char_cols(ch)
+    if cols + w > limit:
+      break
+    cols += w
+    end = idx + 1
+  prefix = text[:end]
+  if end < len(text) and not text[end].isspace():
+    space = prefix.rfind(" ")
+    if space > 0 and len(prefix) - space <= 12:
+      prefix = prefix[:space]
+  return prefix.rstrip() + "…"
+
+
+def _truncate_tail(text: str, max_cols: int = MAX_STEP_PREVIEW_COLS) -> str:
+  if _display_cols(text) <= max_cols:
+    return text
+  limit = max(1, max_cols - 1)
+  cols = 0
+  start = len(text)
+  for idx in range(len(text) - 1, -1, -1):
+    w = _char_cols(text[idx])
+    if cols + w > limit:
+      break
+    cols += w
+    start = idx
+  suffix = text[start:]
+  if start > 0 and not text[start - 1].isspace():
+    space = suffix.find(" ")
+    if 0 <= space <= 12 and space + 1 < len(suffix):
+      suffix = suffix[space + 1:]
+  return "…" + suffix.lstrip()
+
+
+def _activity_preview(thought: str) -> str:
+  cleaned = _clean_preview_text(thought)
+  return _truncate_head(cleaned) if cleaned else ""
+
+
+def _pick_latest_line(text: str) -> str:
+  fallback = ""
+  for raw_line in reversed(text.splitlines()):
+    cleaned = _clean_preview_text(raw_line)
+    if not cleaned:
+      continue
+    if not fallback:
+      fallback = cleaned
+    if any(ch.isalnum() for ch in cleaned):
+      return cleaned
+  return fallback
+
+
+def _reasoning_preview(text: str) -> str:
+  if not text:
+    return ""
+  tail = text[-_PREVIEW_TAIL_SCAN_CHARS:] if len(text) > _PREVIEW_TAIL_SCAN_CHARS else text
+  chosen = _pick_latest_line(tail)
+  if not any(ch.isalnum() for ch in chosen) and len(text) > _PREVIEW_TAIL_SCAN_CHARS:
+    chosen = _pick_latest_line(text)
+  return _truncate_tail(chosen) if chosen else ""
+
+
+def _format_step_name(base: str, preview: str) -> str:
+  return f"{base}: {preview}" if preview else base
 
 
 def _is_allowed_local_origin(parsed) -> bool:
@@ -674,6 +774,7 @@ async def on_message(message: cl.Message) -> None:
     content = ""
     parser = ReasoningParser()
     reasoning = None
+    reasoning_preview_at = 0.0
     activity = None
     thoughts = []
     sources: list[dict] = []
@@ -681,26 +782,89 @@ async def on_message(message: cl.Message) -> None:
     completed = False
     file_output = False
 
+    async def finish_step(step: cl.Step | None, base_name: str, *, send: bool = False) -> None:
+      if step is None:
+        return
+      was_open = getattr(step, "end", None) is None
+      was_streaming = getattr(step, "streaming", False)
+      changed = step.name != base_name or was_open
+      step.name = base_name
+      if was_open:
+        step.end = _utc_now()
+      if send:
+        await step.send()
+      elif changed or was_streaming:
+        await step.update()
+
     async def display(parts: list[tuple[bool, str]]) -> None:
-      nonlocal output_started, reasoning
+      nonlocal output_started, reasoning, reasoning_preview_at
       for is_reasoning, text in parts:
         if is_reasoning:
+          if activity is not None and getattr(activity, "end", None) is None:
+            await finish_step(activity, ACTIVITY_STEP_NAME)
+          now = time.monotonic()
           if reasoning is None:
             reasoning = cl.Step(
-                name="Reasoning", type="tool", parent_id=step_parent_id, default_open=False
+                name=REASONING_STEP_NAME, type="tool", parent_id=step_parent_id, default_open=False
             )
-          await reasoning.stream_token(text)
+            reasoning.start = _utc_now()
+            reasoning.name = _format_step_name(REASONING_STEP_NAME, _reasoning_preview(text))
+            await reasoning.stream_token(text)
+            reasoning_preview_at = now
+          else:
+            reopened = getattr(reasoning, "end", None) is not None
+            if reopened:
+              reasoning.end = None
+            needs_initial = reasoning.name == REASONING_STEP_NAME
+            due = reopened or needs_initial or (now - reasoning_preview_at >= REASONING_PREVIEW_INTERVAL)
+            if not reasoning.streaming:
+              if due:
+                preview = _reasoning_preview(reasoning.output + text)
+                new_name = _format_step_name(REASONING_STEP_NAME, preview)
+                if new_name != reasoning.name:
+                  reasoning.name = new_name
+                  reasoning_preview_at = now
+              await reasoning.stream_token(text)
+            else:
+              await reasoning.stream_token(text)
+              if due:
+                preview = _reasoning_preview(reasoning.output)
+                new_name = _format_step_name(REASONING_STEP_NAME, preview)
+                if new_name != reasoning.name or reopened:
+                  reasoning.name = new_name
+                  await reasoning.update()
+                  reasoning_preview_at = now
         else:
+          if activity is not None and getattr(activity, "end", None) is None:
+            await finish_step(activity, ACTIVITY_STEP_NAME)
+          if reasoning is not None and getattr(reasoning, "end", None) is None:
+            await finish_step(reasoning, REASONING_STEP_NAME)
           await output.stream_token(text)
           output_started = True
 
     async def display_thought(thought: str) -> None:
       nonlocal activity
+      new_name = _format_step_name(ACTIVITY_STEP_NAME, _activity_preview(thought))
+      token = ("\n\n" if thoughts else "") + thought
       if activity is None:
         activity = cl.Step(
-            name="Agent activity", type="tool", parent_id=step_parent_id, default_open=False
+            name=ACTIVITY_STEP_NAME, type="tool", parent_id=step_parent_id, default_open=False
         )
-      await activity.stream_token(("\n\n" if thoughts else "") + thought)
+        activity.start = _utc_now()
+        activity.name = new_name
+        await activity.stream_token(token)
+      else:
+        reopened = getattr(activity, "end", None) is not None
+        if reopened:
+          activity.end = None
+        if not activity.streaming:
+          activity.name = new_name
+          await activity.stream_token(token)
+        else:
+          await activity.stream_token(token)
+          if new_name != activity.name or reopened:
+            activity.name = new_name
+            await activity.update()
       thoughts.append(thought)
 
     if limiter.semaphore.locked():
@@ -757,6 +921,7 @@ async def on_message(message: cl.Message) -> None:
                 if reasoning is not None:
                   await reasoning.remove()
                   reasoning = None
+                  reasoning_preview_at = 0.0
                 parser = ReasoningParser()
                 if output_started:
                   await output.remove()
@@ -775,10 +940,8 @@ async def on_message(message: cl.Message) -> None:
       if not completed:
         raise AnythingLLMError("AnythingLLM stream ended before completion")
       await display(parser.finish())
-      if reasoning is not None:
-        await reasoning.send()
-      if activity is not None:
-        await activity.send()
+      await finish_step(reasoning, REASONING_STEP_NAME, send=True)
+      await finish_step(activity, ACTIVITY_STEP_NAME, send=True)
       if not output.content and not file_output:
         raise AnythingLLMError("AnythingLLM returned an empty response")
       if file_output:
@@ -791,10 +954,8 @@ async def on_message(message: cl.Message) -> None:
     except (httpx.HTTPError, AnythingLLMError) as error:
       logger.error("AnythingLLM chat failed: %s", error)
       await display(parser.finish())
-      if reasoning is not None and reasoning.streaming:
-        await reasoning.send()
-      if activity is not None and activity.streaming:
-        await activity.send()
+      await finish_step(reasoning, REASONING_STEP_NAME, send=True)
+      await finish_step(activity, ACTIVITY_STEP_NAME, send=True)
       if output_started:
         await output.send()
       await cl.Message(content="AnythingLLM could not complete the response. Check the server logs.").send()
