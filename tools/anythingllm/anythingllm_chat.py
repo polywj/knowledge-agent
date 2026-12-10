@@ -805,7 +805,11 @@ async def on_message(message: cl.Message) -> None:
           now = time.monotonic()
           if reasoning is None:
             reasoning = cl.Step(
-                name=REASONING_STEP_NAME, type="tool", parent_id=step_parent_id, default_open=False
+                name=REASONING_STEP_NAME,
+                type="tool",
+                parent_id=step_parent_id,
+                default_open=False,
+                metadata={"avatarName": REASONING_STEP_NAME},
             )
             reasoning.start = _utc_now()
             reasoning.name = _format_step_name(REASONING_STEP_NAME, _reasoning_preview(text))
@@ -848,7 +852,11 @@ async def on_message(message: cl.Message) -> None:
       token = ("\n\n" if thoughts else "") + thought
       if activity is None:
         activity = cl.Step(
-            name=ACTIVITY_STEP_NAME, type="tool", parent_id=step_parent_id, default_open=False
+            name=ACTIVITY_STEP_NAME,
+            type="tool",
+            parent_id=step_parent_id,
+            default_open=False,
+            metadata={"avatarName": ACTIVITY_STEP_NAME},
         )
         activity.start = _utc_now()
         activity.name = new_name
