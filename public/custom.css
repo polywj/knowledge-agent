@@ -1,0 +1,17 @@
+/* Fix Chainlit ScrollContainer double scrollbar caused by nested
+   overflow-y-auto divs where position:absolute descendants (e.g. KaTeX
+   .katex-mathml) escape the unpositioned inner scroll container and inflate
+   the outer relative wrapper's scrollHeight. */
+.relative.flex.flex-col.flex-grow.overflow-y-auto:has(> .flex.flex-col.flex-grow.overflow-y-auto) {
+  overflow-y: hidden;
+  min-height: 0;
+}
+
+.relative.flex.flex-col.flex-grow.overflow-y-auto > .flex.flex-col.flex-grow.overflow-y-auto {
+  position: relative;
+  min-height: 0;
+}
+
+.katex {
+  position: relative;
+}

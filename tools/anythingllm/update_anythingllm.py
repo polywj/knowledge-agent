@@ -123,11 +123,17 @@ def source_path(content: bytes, rel_key: str) -> str:
 def upload_md(
     cfg: Config, md_path: Path, rel_key: str, content: bytes, source: str
 ) -> tuple[str, bool]:
+  char_count = len(content.decode("utf-8-sig").replace("\r\n", "\n"))
+  metadata = {
+      "title": rel_key,
+      "docSource": source,
+      "description": f"{char_count:,} chars",
+  }
   resp = requests.post(
       f"{cfg.base_url}/document/upload",
       headers=cfg.headers,
       files={"file": (md_path.name, content, "text/markdown")},
-      data={"metadata": json.dumps({"title": rel_key, "docSource": source})},
+      data={"metadata": json.dumps(metadata)},
       timeout=120,
   )
   resp.raise_for_status()
