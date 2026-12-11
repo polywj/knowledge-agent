@@ -9,11 +9,12 @@ deleted documents affects all workspaces.
 
 Uploads require a materials-relative source path in the Markdown provenance
 header and use it as docSource. Use --resync to replace all existing uploads,
-including unchanged files. Each use of --resync repeats the full replacement.
-If an upload loses its source metadata, the rejected document is removed;
-failed cleanup is recorded in the manifest and retried on the next run.
-Duplicate filenames require a complete listing of the upload folder to verify
-cleanup.
+including unchanged files. Each use of --resync starts a new full replacement
+and records progress in the manifest so --resync-continue can resume if
+interrupted. If an upload loses its source metadata, the rejected document is
+removed; failed cleanup is recorded in the manifest and retried on the next
+run. Duplicate filenames require a complete listing of the upload folder to
+verify cleanup.
 """
 
 import argparse
@@ -303,6 +304,69 @@ def finish_pending_cleanup(cfg: Config, manifest: dict) -> None:
   save_manifest(manifest)
 
 
+def _validate_resync_state(cfg: Config, resync_state: object) -> list[str]:
+  if not isinstance(resync_state, dict):
+    raise RuntimeError("Invalid resync checkpoint in manifest")
+  if (
+      resync_state.get("base_url") != cfg.base_url
+      or resync_state.get("workspace") != cfg.workspace_slug
+  ):
+    raise RuntimeError(
+        "Resync checkpoint belongs to a different AnythingLLM server or workspace"
+    )
+  completed = resync_state.get("completed")
+  if not isinstance(completed, list) or any(
+      not isinstance(item, str) for item in completed
+  ):
+    raise RuntimeError("Invalid resync checkpoint completed list in manifest")
+  return completed
+
+
+def _seed_legacy_resync(
+    cfg: Config,
+    manifest: dict,
+    pending: dict,
+    current_files: dict[str, Path],
+) -> list[str]:
+  """Infer completed files before an interrupted legacy --resync pending entry."""
+  if (
+      pending.get("base_url") != cfg.base_url
+      or pending.get("workspace") != cfg.workspace_slug
+  ):
+    raise RuntimeError(
+        "Pending sync belongs to a different AnythingLLM server or workspace"
+    )
+  tracked: dict = manifest["docs"]
+  rel_key = pending["rel_key"]
+  if pending.get("new"):
+    if rel_key not in current_files:
+      raise RuntimeError(
+          f"Cannot infer resync checkpoint because pending file is missing: {rel_key}. "
+          "Run --resync to start a new full resync."
+      )
+    seeded = []
+    for key in current_files:
+      if key == rel_key:
+        break
+      if key in tracked:
+        seeded.append(key)
+  else:
+    seeded = [key for key in current_files if key in tracked]
+
+  manifest["resync"] = {
+      "base_url": cfg.base_url,
+      "workspace": cfg.workspace_slug,
+      "completed": seeded,
+  }
+  save_manifest(manifest)
+  print(
+      f"No resync checkpoint in manifest; seeded {len(seeded)} completed file(s) "
+      f"before pending sync: {display_key(rel_key)}",
+      flush=True,
+  )
+  return seeded
+
+
 def finish_pending(cfg: Config, manifest: dict, retry_uncertain: bool) -> None:
   pending = manifest.get("pending")
   if not pending:
@@ -359,6 +423,19 @@ def finish_pending(cfg: Config, manifest: dict, retry_uncertain: bool) -> None:
     manifest["docs"][rel_key] = new
   else:
     manifest["docs"].pop(rel_key, None)
+  resync_state = manifest.get("resync")
+  if (
+      isinstance(resync_state, dict)
+      and resync_state.get("base_url") == cfg.base_url
+      and resync_state.get("workspace") == cfg.workspace_slug
+      and isinstance(resync_state.get("completed"), list)
+  ):
+    completed = resync_state["completed"]
+    if new:
+      if rel_key not in completed:
+        completed.append(rel_key)
+    elif rel_key in completed:
+      completed.remove(rel_key)
   del manifest["pending"]
   save_manifest(manifest)
 
@@ -386,12 +463,39 @@ def discover_markdown() -> dict[str, Path]:
   return files
 
 
-def sync(retry_uncertain: bool = False, resync: bool = False) -> None:
+def sync(
+    retry_uncertain: bool = False,
+    resync: bool = False,
+    resync_continue: bool = False,
+) -> None:
+  if resync and resync_continue:
+    raise ValueError("Cannot combine resync and resync_continue")
+
   cfg = load_config()
   manifest = load_manifest()
   tracked: dict = manifest["docs"]
   finish_pending_cleanup(cfg, manifest)
   pending = manifest.get("pending")
+  resync_mode = resync or resync_continue
+  current_files: dict[str, Path] | None = None
+
+  if resync_continue:
+    resync_state = manifest.get("resync")
+    if resync_state is not None:
+      completed_list = _validate_resync_state(cfg, resync_state)
+      print(
+          f"Continuing resync ({len(completed_list)} completed file(s) recorded).",
+          flush=True,
+      )
+    elif pending:
+      print("Discovering Markdown files...", flush=True)
+      current_files = discover_markdown()
+      print(f"Found {len(current_files)} Markdown files.", flush=True)
+      _seed_legacy_resync(cfg, manifest, pending, current_files)
+    else:
+      raise RuntimeError(
+          "No interrupted --resync found in manifest; run --resync to start a new full resync."
+      )
 
   added = 0
   updated = 0
@@ -415,9 +519,25 @@ def sync(retry_uncertain: bool = False, resync: bool = False) -> None:
     elif was_remove:
       removed += 1
 
-  print("Discovering Markdown files...", flush=True)
-  current_files = discover_markdown()
-  print(f"Found {len(current_files)} Markdown files.", flush=True)
+  if resync:
+    initial_completed = [resumed_key] if resumed_key else []
+    manifest["resync"] = {
+        "base_url": cfg.base_url,
+        "workspace": cfg.workspace_slug,
+        "completed": initial_completed,
+    }
+    save_manifest(manifest)
+
+  resync_completed: set[str] = (
+      set(_validate_resync_state(cfg, manifest["resync"]))
+      if resync_mode
+      else set()
+  )
+
+  if current_files is None:
+    print("Discovering Markdown files...", flush=True)
+    current_files = discover_markdown()
+    print(f"Found {len(current_files)} Markdown files.", flush=True)
 
   for index, (rel_key, md_path) in enumerate(current_files.items(), start=1):
     shown_key = display_key(rel_key)
@@ -427,7 +547,8 @@ def sync(retry_uncertain: bool = False, resync: bool = False) -> None:
     digest = hashlib.sha256(content).hexdigest()
     prev = tracked.get(rel_key)
     if prev and prev.get("md_sha256") == digest and (
-        not resync or (rel_key == resumed_key and prev.get("doc_source") == source)
+        not resync_mode
+        or (rel_key in resync_completed and prev.get("doc_source") == source)
     ):
       continue
 
@@ -468,6 +589,8 @@ def sync(retry_uncertain: bool = False, resync: bool = False) -> None:
     }
     save_manifest(manifest)
     finish_pending(cfg, manifest, retry_uncertain=False)
+    if resync_mode:
+      resync_completed.add(rel_key)
     print(f"  Completed: {shown_key}", flush=True)
     if is_update:
       updated += 1
@@ -493,6 +616,10 @@ def sync(retry_uncertain: bool = False, resync: bool = False) -> None:
     print(f"  Completed removal: {shown_key}", flush=True)
     removed += 1
 
+  if resync_mode and "resync" in manifest:
+    del manifest["resync"]
+    save_manifest(manifest)
+
   print(f"Synced: +{added} added, ~{updated} updated, -{removed} removed.")
 
 
@@ -506,7 +633,8 @@ if __name__ == "__main__":
           " has finished"
       ),
   )
-  parser.add_argument(
+  resync_group = parser.add_mutually_exclusive_group()
+  resync_group.add_argument(
       "--resync",
       action="store_true",
       help=(
@@ -514,6 +642,18 @@ if __name__ == "__main__":
           "purging old documents affects all workspaces"
       ),
   )
+  resync_group.add_argument(
+      "--resync-continue",
+      action="store_true",
+      help=(
+          "Resume an interrupted --resync from the manifest checkpoint "
+          "without re-replacing already completed files"
+      ),
+  )
   args = parser.parse_args()
-  sync(retry_uncertain=args.retry_uncertain, resync=args.resync)
+  sync(
+      retry_uncertain=args.retry_uncertain,
+      resync=args.resync,
+      resync_continue=args.resync_continue,
+  )
   
